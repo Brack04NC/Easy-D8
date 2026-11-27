@@ -1,0 +1,24 @@
+{
+  "name": "easy-d8-admin-tools",
+  "version": "0.5.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "scripts": {
+    "build": "tsc",
+    "admin": "node scripts/set-admin.mjs",
+    "beta:invite": "node scripts/beta-invite.mjs",
+    "cleanup": "node scripts/cleanup.mjs",
+    "seed:emulator": "node scripts/seed-emulator.mjs",
+    "migrate": "node scripts/migrate.mjs"
+  },
+  "dependencies": {
+    "firebase-admin": "14.5.0"
+  },
+  "devDependencies": {
+    "@types/node": "22.19.19",
+    "typescript": "5.9.3"
+  }
+}

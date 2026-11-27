@@ -1,0 +1,40 @@
+import type { DiscoveryProfile } from "@/lib/firebase/types";
+
+export const demoProfiles: DiscoveryProfile[] = [
+  {
+    id: "demo-giulia",
+    name: "Giulia",
+    age: 28,
+    distance: "3 km",
+    affinity: 87,
+    image: "profiles/giulia.webp",
+    online: true,
+    verified: true,
+    intentions: ["Qualcosa di leggero", "Stasera", "Solo se c’è intesa"],
+    bio: "Cocktail ben fatti, ironia e conversazioni senza giochi strani.",
+  },
+  {
+    id: "demo-luca",
+    name: "Luca",
+    age: 31,
+    distance: "5 km",
+    affinity: 82,
+    image: "profiles/luca.webp",
+    online: true,
+    verified: true,
+    intentions: ["Conoscersi dal vivo", "Senza pressioni", "Serata libera"],
+    bio: "Musica live, cucina e persone capaci di dire ciò che vogliono.",
+  },
+  {
+    id: "demo-elisa",
+    name: "Elisa",
+    age: 29,
+    distance: "7 km",
+    affinity: 79,
+    image: "profiles/elisa.webp",
+    online: false,
+    verified: true,
+    intentions: ["Qualcosa di leggero", "Weekend", "Rispetto reciproco"],
+    bio: "Spontanea, curiosa e sempre pronta per un posto nuovo.",
+  },
+];

@@ -1,0 +1,46 @@
+name: Easy-D8 CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            admin-tools/package-lock.json
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: '21'
+      - run: npm ci
+      - run: npm --prefix admin-tools ci
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run test:integration
+      - name: Build demo without Firebase
+        run: npm run build:demo
+      - name: Build connected beta with synthetic Firebase configuration
+        run: npm run build
+        env:
+          VITE_APP_MODE: connected
+          VITE_BASE_PATH: /
+          VITE_FIREBASE_API_KEY: demo-api-key
+          VITE_FIREBASE_AUTH_DOMAIN: demo-easy-d8.firebaseapp.com
+          VITE_FIREBASE_PROJECT_ID: demo-easy-d8
+          VITE_FIREBASE_APP_ID: demo-app-id
