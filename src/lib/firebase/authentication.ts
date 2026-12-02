@@ -1,5 +1,4 @@
 import { sendEmailVerification, sendPasswordResetEmail, signInWithEmailAndPassword, signOut } from "firebase/auth";
-import { Capacitor } from "@capacitor/core";
 import { firebaseServices } from "./client";
 
 export async function login(email: string, password: string) {
@@ -8,10 +7,6 @@ export async function login(email: string, password: string) {
 
 export async function logout() {
   await signOut(firebaseServices().auth);
-  if (Capacitor.isNativePlatform()) {
-    const { FirebaseAuthentication } = await import("@capacitor-firebase/authentication");
-    await FirebaseAuthentication.signOut().catch(() => {});
-  }
 }
 
 export async function resetPassword(email: string) {

@@ -1,6 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { mkdtemp, readdir, readFile, rm, stat } from 'node:fs/promises';
 import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { execFile } from 'node:child_process';
 import { initializeApp, deleteApp } from 'firebase/app';
@@ -13,7 +17,7 @@ const {getAuth:adminAuth}=requireAdmin('firebase-admin/auth');
 const {getFirestore:adminDb,FieldValue,Timestamp:AdminTimestamp}=requireAdmin('firebase-admin/firestore');
 const run=promisify(execFile);
 if (!process.env.FIREBASE_AUTH_EMULATOR_HOST || !process.env.FIRESTORE_EMULATOR_HOST || process.env.GCLOUD_PROJECT!=='demo-easy-d8') throw new Error('Tests require demo-easy-d8 Auth/Firestore emulators.');
-const profile=name=>({name,birthDate:'1996-04-20',bio:'Rispetto e consenso.',city:'Osimo',gender:'Non binario',intentions:['Solo se c’è intesa'],imageUrl:'',visible:true,acceptCommunity:true});
+const profile=name=>({name,birthDate:'1996-04-20',bio:'Rispetto e consenso.',city:'Osimo',gender:'Non binario',intentions:['Solo se c’è intesa'],avatarId:'violet',visible:true,acceptCommunity:true,acceptMatching:true});
 const denied=e=>['permission-denied','unauthenticated','failed-precondition','invalid-argument'].includes(e.code);
 const deniedByRules = error => error.code === 'permission-denied';
 
@@ -21,19 +25,24 @@ test('Firebase direct: real SDK, Auth tokens, Rules and offline administration',
  const adminApp=initializeAdmin({projectId:'demo-easy-d8'},'integration-admin');
  const authServer=adminAuth(adminApp), server=adminDb(adminApp), apps=[];
  for(const c of await server.listCollections()) await server.recursiveDelete(c);
+ function browserClient(name) {
+  const app=initializeApp({projectId:'demo-easy-d8',apiKey:'demo-api-key',authDomain:'demo-easy-d8.firebaseapp.com',appId:'demo-app-id'},name);apps.push(app);
+  const auth=getAuth(app);connectAuthEmulator(auth,`http://${process.env.FIREBASE_AUTH_EMULATOR_HOST}`,{disableWarnings:true});
+  const db=getFirestore(app),[host,port]=process.env.FIRESTORE_EMULATOR_HOST.split(':');connectFirestoreEmulator(db,host,Number(port));
+  return {app,auth,db,call:createOperations({auth,db})};
+ }
  async function client(name,verified=true,signIn=true,invited=true){
   const uid=`test-${name}`,email=`${name}@example.test`,password='EasyD8-Local-Only-Password!';
   await authServer.createUser({uid,email,password,emailVerified:verified});
   if (invited) await server.doc(`betaInvites/${uid}`).set({active:true});
-  const app=initializeApp({projectId:'demo-easy-d8',apiKey:'demo-api-key',authDomain:'demo-easy-d8.firebaseapp.com',appId:'demo-app-id'},name);apps.push(app);
-  const auth=getAuth(app);connectAuthEmulator(auth,`http://${process.env.FIREBASE_AUTH_EMULATOR_HOST}`,{disableWarnings:true});
-  const db=getFirestore(app),[host,port]=process.env.FIRESTORE_EMULATOR_HOST.split(':');connectFirestoreEmulator(db,host,Number(port));
+  const browser = browserClient(name);
+  const {auth,call} = browser;
   if(signIn)await signInWithEmailAndPassword(auth,email,password);
-  const call=createOperations({auth,db}); if(signIn && verified && invited)await call('initializeAccount');
-  return{uid,email,password,app,auth,db,call};
+  if(signIn && verified && invited)await call('initializeAccount');
+  return{uid,email,password,...browser};
  }
  function matchFeed(client) {
-  return query(collection(client.db,'matches'),where('members','array-contains',client.uid),where('lastMessage','==',''),orderBy('updatedAt','desc'),limit(100));
+  return query(collection(client.db,'matches'),where('members','array-contains',client.uid),where('schemaVersion','==',3),orderBy('updatedAt','desc'),limit(100));
  }
  async function rawBudget(c,batch,action,key){
   const ref=doc(c.db,'rateLimits',c.uid,'actions',action),old=(await getDoc(ref)).data();
@@ -84,13 +93,13 @@ test('Firebase direct: real SDK, Auth tokens, Rules and offline administration',
    const c=await client('guest',true,false);await assert.rejects(getDoc(doc(c.db,'profiles',alice.uid)),denied);await signInAnonymously(c.auth);await assert.rejects(c.call('initializeAccount'),denied);await assert.rejects(getDoc(doc(c.db,'accounts',alice.uid)),denied);
   });
   await t.test('Rules reject a forged adult age for an underage birth date outside app validation',async()=>{
-   const batch=writeBatch(minor.db);await rawBudget(minor,batch,'profile','profile');const {birthDate:_,acceptCommunity:__,...fields}=profile('Minor');
-   batch.update(doc(minor.db,'accounts',minor.uid),{birthDate:Timestamp.fromDate(new Date('2015-01-01T00:00:00Z')),profileComplete:true,status:'active',communityVersion:'1',communityAcceptedAt:serverTimestamp(),updatedAt:serverTimestamp()});
-   batch.set(doc(minor.db,'profiles',minor.uid),{...fields,age:30,status:'active',verified:false,createdAt:serverTimestamp(),updatedAt:serverTimestamp()});await assert.rejects(batch.commit(),denied);
+   const batch=writeBatch(minor.db);await rawBudget(minor,batch,'profile','profile');const {birthDate:_,acceptCommunity:__,acceptMatching:___,...fields}=profile('Minor');
+   batch.update(doc(minor.db,'accounts',minor.uid),{birthDate:Timestamp.fromDate(new Date('2015-01-01T00:00:00Z')),profileComplete:true,status:'active',communityVersion:'2',communityAcceptedAt:serverTimestamp(),matchingConsent:{version:'1',acceptedAt:serverTimestamp(),withdrawnAt:null},updatedAt:serverTimestamp()});
+   batch.set(doc(minor.db,'profiles',minor.uid),{...fields,schemaVersion:3,age:30,status:'active',verified:false,createdAt:serverTimestamp(),updatedAt:serverTimestamp()});await assert.rejects(batch.commit(),deniedByRules);
   });
   for(const[c,name]of[[alice,'Alice'],[bob,'Bob'],[mallory,'Mallory']])await c.call('saveProfile',profile(name));
   await t.test('profiles, preferences and saved data survive logout/login',async()=>{
-   await alice.call('savePreferences',{ageMin:21,ageMax:45,gender:'Tutti',city:'Osimo',intentions:[],visible:true});await alice.call('setSaved',{targetUid:bob.uid,saved:true});
+   await alice.call('saveFilters',{ageMin:21,ageMax:45,gender:'Tutti',city:'Osimo',intentions:[]});await alice.call('setSaved',{targetUid:bob.uid,saved:true});
    await signOut(alice.auth);await signInWithEmailAndPassword(alice.auth,alice.email,alice.password);await alice.call('initializeAccount');
    assert.equal((await getDoc(doc(alice.db,'accounts',alice.uid))).get('preferences.ageMin'),21);assert.equal((await getDoc(doc(alice.db,'profiles',alice.uid))).get('name'),'Alice');assert.ok((await getDoc(doc(alice.db,'accounts',alice.uid,'saved',bob.uid))).exists());
    await assert.rejects(getDoc(doc(bob.db,'accounts',alice.uid)),denied);await assert.rejects(getDocs(collection(bob.db,'accounts',alice.uid,'saved')),denied);
@@ -103,29 +112,86 @@ test('Firebase direct: real SDK, Auth tokens, Rules and offline administration',
   await t.test('profile age cannot be edited without matching the private birth date',async()=>{
    await assert.rejects(updateDoc(doc(alice.db,'profiles',alice.uid),{age:18,updatedAt:serverTimestamp()}),denied);
   });
-  await t.test('discovery is bounded and excludes hidden profiles',async()=>{
-   await assert.rejects(getDocs(collection(alice.db,'profiles')),denied);
-   await alice.call('savePreferences',{ageMin:21,ageMax:45,gender:'Tutti',city:'',intentions:[],visible:false});
+  await t.test('discovery shares exact eligible slots without exposing the invitation roster',async()=>{
+   const directory = doc(alice.db,'betaDirectory','current');
+   const roster = [alice.uid,bob.uid,mallory.uid,moderator.uid];
+   await server.doc('betaDirectory/current').set({uids:roster});
+   for (const [index, uid] of roster.entries()) await server.doc(`betaDiscoverySlots/${index + 1}`).set({uid});
+   const slot = doc(bob.db,'betaDiscoverySlots','1');
+   const revision = doc(bob.db,'betaDiscovery','current');
+   const first = (await getDoc(revision)).get('updatedAt');
+   assert.deepEqual((await getDoc(slot)).data(), {uid:alice.uid});
+   await assert.rejects(getDoc(directory), deniedByRules);
+   await assert.rejects(updateDoc(directory, {uids:[alice.uid]}), deniedByRules);
+   await assert.rejects(getDocs(collection(bob.db,'betaDiscoverySlots')), deniedByRules);
+   await assert.rejects(getDoc(doc(bob.db,'betaDiscoverySlots','4')), deniedByRules);
+   await assert.rejects(getDoc(doc(bob.db,'betaDiscoverySlots','20')), deniedByRules);
+   await assert.rejects(getDocs(collection(alice.db,'profiles')),deniedByRules);
+   assert.equal((await getDoc(doc(bob.db,'profiles',alice.uid))).get('avatarId'),'violet');
+   await alice.call('setProfileVisibility',{visible:false});
+   await assert.rejects(getDoc(slot),deniedByRules);
    await assert.rejects(getDoc(doc(bob.db,'profiles',alice.uid)),denied);
-   const q=query(collection(bob.db,'profiles'),where('status','==','active'),where('visible','==',true),where('age','>=',18),where('age','<=',99),limit(50));assert.ok(!(await getDocs(q)).docs.some(d=>d.id===alice.uid));
-   await alice.call('savePreferences',{ageMin:21,ageMax:45,gender:'Tutti',city:'',intentions:[],visible:true});
+   assert.ok(!(await getDoc(revision)).get('updatedAt').isEqual(first));
+   const q=query(collection(bob.db,'profiles'),where('status','==','active'),where('visible','==',true),where('age','>=',18),where('age','<=',99),limit(50));
+   await assert.rejects(getDocs(q), deniedByRules);
+   await alice.call('setProfileVisibility',{visible:true});
+   assert.equal((await getDoc(slot)).get('uid'),alice.uid);
+  });
+  await t.test('filter changes in another session retain the newest profile visibility', async () => {
+   const otherTab = browserClient('alice-other-tab');
+   await signInWithEmailAndPassword(otherTab.auth, alice.email, alice.password);
+   const old = (await getDoc(doc(otherTab.db,'accounts',alice.uid))).get('preferences');
+   const { visible: _, ...filters } = old;
+   await alice.call('setProfileVisibility',{visible:false});
+   await otherTab.call('saveFilters',{...filters,city:'Ancona'});
+   assert.equal((await server.doc(`accounts/${alice.uid}`).get()).get('preferences.visible'),false);
+   assert.equal((await server.doc(`profiles/${alice.uid}`).get()).get('visible'),false);
+   await assert.rejects(getDoc(doc(bob.db,'betaDiscoverySlots','1')),deniedByRules);
+   await alice.call('setProfileVisibility',{visible:true});
+  });
+  await t.test('protected profile writes reject external links and unknown avatars',async()=>{
+   for (const fields of [{imageUrl:'https://example.test/portrait.png'}, {avatarId:'https://example.test/portrait.png'}]) {
+    const batch = writeBatch(alice.db);
+    await rawBudget(alice,batch,'profile','profile');
+    batch.update(doc(alice.db,'profiles',alice.uid),{...fields,updatedAt:serverTimestamp()});
+    await assert.rejects(batch.commit(),deniedByRules);
+   }
   });
   let matchId;
   await t.test('unilateral interests cannot create forged matches; reciprocal interests create one',async()=>{
    assert.equal((await alice.call('likeProfile',{targetUid:bob.uid})).matched,false);assert.equal((await server.collection('matches').get()).size,0);
-   const id=[alice.uid,bob.uid].sort().join('~');const a=(await getDoc(doc(alice.db,'profiles',alice.uid))).data(),b=(await getDoc(doc(alice.db,'profiles',bob.uid))).data();const summary=p=>({name:p.name,age:p.age,city:p.city,imageUrl:p.imageUrl});
-   await assert.rejects(setDoc(doc(alice.db,'matches',id),{members:[alice.uid,bob.uid].sort(),memberProfiles:{[alice.uid]:summary(a),[bob.uid]:summary(b)},status:'active',lastMessage:'',lastMessageId:'',createdAt:serverTimestamp(),updatedAt:serverTimestamp()}),denied);
+   await assert.rejects(getDoc(doc(bob.db,'likes',`${alice.uid}~${bob.uid}`)),deniedByRules);
+   const id=[alice.uid,bob.uid].sort().join('~');
+   await assert.rejects(setDoc(doc(alice.db,'matches',id),{members:[alice.uid,bob.uid].sort(),schemaVersion:3,status:'active',lastMessageId:'',createdAt:serverTimestamp(),updatedAt:serverTimestamp()}),deniedByRules);
    const result=await bob.call('likeProfile',{targetUid:alice.uid});assert.equal(result.matched,true);matchId=result.matchId;assert.equal((await server.collection('matches').get()).size,1);
+   assert.equal((await getDoc(doc(bob.db,'likes',`${alice.uid}~${bob.uid}`))).get('fromUid'),alice.uid);
   });
-  await t.test('concurrent reciprocal interests complete a match',async()=>{
-   const results=await Promise.all([bob.call('likeProfile',{targetUid:mallory.uid}),mallory.call('likeProfile',{targetUid:bob.uid})]);assert.ok(results.some(r=>r.matched));
-   assert.ok((await server.doc(`matches/${[bob.uid,mallory.uid].sort().join('~')}`).get()).exists);
+  await t.test('concurrent reciprocal interests complete one canonical match in either order',async()=>{
+   for (const round of [1,2,3,4]) {
+    const first = await client(`concurrent-first-${round}`);
+    const second = await client(`concurrent-second-${round}`);
+    try {
+     await first.call('saveProfile',profile('First'));
+     await second.call('saveProfile',profile('Second'));
+     const ordered = round % 2 ? [[first,second],[second,first]] : [[second,first],[first,second]];
+     const results = await Promise.allSettled(ordered.map(([actor,other]) => actor.call('likeProfile',{targetUid:other.uid})));
+     for (const result of results) if (result.status === 'rejected') throw result.reason;
+     assert.ok(results.some(result => result.status === 'fulfilled' && result.value.matched));
+     const id = [first.uid,second.uid].sort().join('~');
+     assert.deepEqual((await server.doc(`matches/${id}`).get()).get('members'),[first.uid,second.uid].sort());
+     assert.equal((await first.call('likeProfile',{targetUid:second.uid})).matchId,id);
+     assert.equal((await second.call('likeProfile',{targetUid:first.uid})).matchId,id);
+    } finally {
+     await Promise.all([first,second].map(actor => server.doc(`betaInvites/${actor.uid}`).delete()));
+    }
+   }
   });
   await t.test('messages are persistent, participant-only and idempotent',async()=>{
    const msg={matchId,messageId:'message-id-alice-0001',text:'Ciao, conosciamoci con rispetto.'};await alice.call('sendMessage',msg);await alice.call('sendMessage',msg);
    assert.equal((await server.collection(`matches/${matchId}/messages`).get()).size,1);assert.equal((await getDoc(doc(bob.db,'matches',matchId,'messages',msg.messageId))).get('text'),msg.text);
    const match = (await getDocs(matchFeed(bob))).docs.find(item => item.id === matchId);
-   assert.equal(match.get('lastMessage'), '');
+   assert.equal(match.get('lastMessage'), undefined);
+   assert.equal(match.get('memberProfiles'), undefined);
    assert.equal(match.get('lastMessageId'), msg.messageId);
    await assert.rejects(getDoc(doc(mallory.db,'matches',matchId,'messages',msg.messageId)),denied);await assert.rejects(mallory.call('sendMessage',{...msg,messageId:'intruder-message-0001'}),denied);
    await assert.rejects(updateDoc(doc(alice.db,'matches',matchId),{lastMessage:'Forged message'}),denied);await assert.rejects(updateDoc(doc(alice.db,'matches',matchId,'messages',msg.messageId),{text:'Rewritten'}),denied);
@@ -151,6 +217,7 @@ test('Firebase direct: real SDK, Auth tokens, Rules and offline administration',
   await t.test('personal blocks revoke both directions of chat and can be removed',async()=>{
    await bob.call('blockProfile',{targetUid:alice.uid,blocked:true});
    for(const [client, peer] of [[alice,bob],[bob,alice]]) {
+    await assert.rejects(getDoc(doc(client.db,'likes',`${peer.uid}~${client.uid}`)), deniedByRules);
     await assert.rejects(getDoc(doc(client.db,'profiles',peer.uid)), deniedByRules);
     await assert.rejects(getDoc(doc(client.db,'matches',matchId)), deniedByRules);
     await assert.rejects(getDoc(doc(client.db,'matches',matchId,'messages','message-id-alice-0001')), deniedByRules);
@@ -158,29 +225,59 @@ test('Firebase direct: real SDK, Auth tokens, Rules and offline administration',
     await assert.rejects(client.call('sendMessage',{matchId,messageId:'blocked-message-0001',text:'Blocked'}), deniedByRules);
     await assert.rejects(client.call('likeProfile',{targetUid:peer.uid}), deniedByRules);
     const match = (await getDocs(matchFeed(client))).docs.find(item => item.id === matchId);
-    assert.equal(match.get('lastMessage'), '');
+    assert.equal(match.get('memberProfiles'), undefined);
    }
+   await bob.call('reportMessage',{matchId,messageId:'message-id-alice-0001',targetUid:alice.uid,category:'content',reason:'Contenuto sintetico per il collaudo.'});
+   const reportId = `${matchId}~message-id-alice-0001~${bob.uid}`;
+   await assert.rejects(getDoc(doc(alice.db,'reports',reportId)),deniedByRules);
    await assert.rejects(alice.call('blockProfile',{targetUid:bob.uid,blocked:false}),denied);
    await bob.call('blockProfile',{targetUid:alice.uid,blocked:false});await bob.call('sendMessage',{matchId,messageId:'unblocked-message-001',text:'Ora possiamo parlare.'});
   });
   await t.test('reports cannot be forged or spammed by bypassing browser checks',async()=>{
    const reporter=await client('reporter');await reporter.call('saveProfile',profile('Reporter'));
-   const batch=writeBatch(reporter.db);await rawBudget(reporter,batch,'reports','first');for(const id of['first','second'])batch.set(doc(reporter.db,'reports',id),{fromUid:reporter.uid,targetUid:alice.uid,reason:'Segnalazione di prova.',status:'open',createdAt:serverTimestamp()});await assert.rejects(batch.commit(),denied);
-   for(let i=0;i<5;i++)await reporter.call('reportProfile',{targetUid:alice.uid,reason:'Segnalazione fittizia di test.'});
-   await assert.rejects(reporter.call('reportProfile',{targetUid:alice.uid,reason:'Oltre il limite di test.'}),e=>e.code==='resource-exhausted');
+   const batch=writeBatch(reporter.db);await rawBudget(reporter,batch,'reports','first');for(const id of['first','second'])batch.set(doc(reporter.db,'reports',id),{fromUid:reporter.uid,targetUid:alice.uid,category:'other',reason:'Segnalazione di prova.',status:'open',createdAt:serverTimestamp()});await assert.rejects(batch.commit(),denied);
+   await assert.rejects(reporter.call('reportMessage',{matchId,messageId:'message-id-alice-0001',targetUid:alice.uid,category:'content',reason:''}),deniedByRules);
+   for(let i=0;i<5;i++)await reporter.call('reportProfile',{targetUid:alice.uid,category:'other',reason:'Segnalazione fittizia di test.'});
+   await assert.rejects(reporter.call('reportProfile',{targetUid:alice.uid,category:'other',reason:'Oltre il limite di test.'}),e=>e.code==='resource-exhausted');
    await assert.rejects(setDoc(doc(reporter.db,'rateLimits',reporter.uid,'actions','reports'),{count:1,windowStartedAt:serverTimestamp(),operationId:'bypass',updatedAt:serverTimestamp()}),denied);
   });
   await t.test('a rate-limit window resets only after its server-side expiry',async()=>{
    await server.doc('rateLimits/test-reporter/actions/reports').update({windowStartedAt:AdminTimestamp.fromMillis(Date.now()-61000)});
-   const reporterAuth=getAuth(apps.find(app=>app.name==='reporter'));const reporterDb=getFirestore(apps.find(app=>app.name==='reporter'));await createOperations({auth:reporterAuth,db:reporterDb})('reportProfile',{targetUid:alice.uid,reason:'Nuova finestra di prova.'});assert.equal((await server.doc('rateLimits/test-reporter/actions/reports').get()).get('count'),1);
+   const reporterAuth=getAuth(apps.find(app=>app.name==='reporter'));const reporterDb=getFirestore(apps.find(app=>app.name==='reporter'));await createOperations({auth:reporterAuth,db:reporterDb})('reportProfile',{targetUid:alice.uid,category:'other',reason:'Nuova finestra di prova.'});assert.equal((await server.doc('rateLimits/test-reporter/actions/reports').get()).get('count'),1);
   });
   await t.test('admin requires trusted Auth claim plus current Firestore role',async()=>{
    for(const[name,data]of[['adminListUsers',{}],['adminGetUser',{targetUid:bob.uid}],['adminSetStatus',{targetUid:bob.uid,blocked:true,reason:'Forged role'}]])await assert.rejects(alice.call(name,data),denied);
    await authServer.setCustomUserClaims(mallory.uid,{admin:true});await mallory.auth.currentUser.getIdToken(true);await assert.rejects(getDocs(query(collection(mallory.db,'accounts'),limit(25))),denied);
    await run(process.execPath,['admin-tools/scripts/set-admin.mjs','--project','demo-easy-d8','--email',moderator.email,'--emulator'],{cwd:process.cwd(),env:process.env});await moderator.auth.currentUser.getIdToken(true);
    const list=await moderator.call('adminListUsers');assert.ok(list.users.some(u=>u.uid===bob.uid));
-   const detail=await moderator.call('adminGetUser',{targetUid:alice.uid});assert.equal(detail.account.birthDate,'1996-04-20');assert.equal(detail.reports.length,6);assert.equal(detail.authentication,null);
-   await assert.rejects(getDoc(doc(moderator.db,'matches',matchId,'messages','message-id-alice-0001')),denied);
+   const detail=await moderator.call('adminGetUser',{targetUid:alice.uid});assert.equal(detail.account.birthDate,'1996-04-20');assert.equal(detail.reports.length,7);assert.equal(detail.authentication,null);
+   await assert.rejects(getDoc(doc(moderator.db,'matches',matchId,'messages','unblocked-message-001')),deniedByRules);
+  });
+  await t.test('moderation can inspect and hide only the exact reported message', async () => {
+   const messageId = 'message-id-alice-0001';
+   const reportId = `${matchId}~${messageId}~${bob.uid}`;
+   const original = (await server.doc(`reports/${reportId}`).get()).data();
+   assert.match(original.caseReference, /^[0-9a-f-]{36}$/);
+   assert.equal(original.caseReference.includes(bob.uid), false);
+   const duplicate = await bob.call('reportMessage',{matchId,messageId,targetUid:alice.uid,category:'other',reason:'Secondo invio.'});
+   assert.deepEqual(duplicate,{caseReference:original.caseReference,status:'open',alreadyReported:true});
+   const lookup = (await moderator.call('adminFindReport',{caseReference:original.caseReference})).report;
+   assert.equal(lookup.id,reportId);
+   const activeQueue = await moderator.call('adminListReports',{category:'content'});
+   assert.deepEqual(activeQueue.reports.map(item=>item.id),[reportId]);
+   const report = await moderator.call('adminReadReportMessage',{reportId});
+   assert.match(report.message.text, /Ciao/);
+   await assert.rejects(updateDoc(doc(moderator.db,'matches',matchId,'messages','unblocked-message-001'),
+    {text:'',hiddenAt:serverTimestamp()}),deniedByRules);
+   await moderator.call('adminResolveReport',{reportId,status:'resolved',resolution:'Oscuramento del messaggio di prova.',hideMessage:true});
+   const hidden = (await getDoc(doc(alice.db,'matches',matchId,'messages',messageId))).data();
+   assert.equal(hidden.text, '');
+   assert.ok(hidden.hiddenAt);
+   assert.equal('hiddenReportId' in hidden, false);
+   assert.equal((await moderator.call('adminReadReportMessage',{reportId})).message, null);
+   assert.equal((await moderator.call('adminFindReport',{caseReference:original.caseReference})).report.status,'resolved');
+   assert.equal((await bob.call('reportMessage',{matchId,messageId,targetUid:alice.uid,category:'other',reason:''})).status,'resolved');
+   assert.deepEqual((await moderator.call('adminListReports',{category:'content'})).reports,[]);
   });
   await t.test('admin lists all app accounts with pagination and exact email search',async()=>{
    const batch=server.batch();for(let i=0;i<31;i++){const id=`paging-${String(i).padStart(3,'0')}`;batch.set(server.doc(`accounts/${id}`),{schemaVersion:2,email:`${id}@example.test`,emailLower:`${id}@example.test`,emailVerified:false,role:'user',status:'pending',profileComplete:false,preferences:{ageMin:18,ageMax:99,gender:'Tutti',city:'',intentions:[],visible:true},createdAt:FieldValue.serverTimestamp(),updatedAt:FieldValue.serverTimestamp()});}await batch.commit();
@@ -190,7 +287,7 @@ test('Firebase direct: real SDK, Auth tokens, Rules and offline administration',
   await t.test('admin blocks app access immediately with an existing Auth session, then unblocks',async()=>{
    await moderator.call('adminSetStatus',{targetUid:bob.uid,blocked:true,reason:'Blocco di prova motivato.'});assert.equal((await authServer.getUser(bob.uid)).disabled,false);
    await assert.rejects(getDoc(doc(bob.db,'profiles',alice.uid)),denied);await assert.rejects(bob.call('sendMessage',{matchId,messageId:'global-block-msg-0001',text:'Blocked'}),denied);
-   await assert.rejects(bob.call('savePreferences',{ageMin:18,ageMax:99,gender:'Tutti',city:'',intentions:[],visible:true}),denied);
+   await assert.rejects(bob.call('saveFilters',{ageMin:18,ageMax:99,gender:'Tutti',city:'',intentions:[]}),denied);
    await bob.call('initializeAccount');assert.equal((await getDoc(doc(bob.db,'accounts',bob.uid))).get('status'),'blocked');
    await moderator.call('adminSetStatus',{targetUid:bob.uid,blocked:false,reason:'Sblocco di prova motivato.'});await bob.call('sendMessage',{matchId,messageId:'global-unblock-msg-01',text:'Sbloccato.'});
    await assert.rejects(moderator.call('adminSetStatus',{targetUid:moderator.uid,blocked:true,reason:'Self block'}),denied);
@@ -212,6 +309,63 @@ test('Firebase direct: real SDK, Auth tokens, Rules and offline administration',
    }
    await unblock();
    assert.equal((await profile.get()).get('visible'), true);
+  });
+  await t.test('closing a match ends chat without reopening it on repeated likes', async () => {
+   const first = await client('close-first');
+   const second = await client('close-second');
+   await first.call('saveProfile',profile('First'));
+   await second.call('saveProfile',profile('Second'));
+   await first.call('likeProfile',{targetUid:second.uid});
+   const {matchId} = await second.call('likeProfile',{targetUid:first.uid});
+   await first.call('closeMatch',{matchId});
+   assert.equal((await getDocs(matchFeed(second))).docs.find(item => item.id === matchId).get('status'),'closed');
+   await assert.rejects(second.call('sendMessage',{matchId,messageId:'closed-message-0001',text:'Hi'}),denied);
+   assert.deepEqual(await second.call('likeProfile',{targetUid:first.uid}),{matched:false,matchId:null,closed:true});
+  });
+  await t.test('withdrawal during a moderation block keeps the profile unavailable after unblock', async () => {
+   const blocked = await client('blocked-consent');
+   await blocked.call('saveProfile',profile('Blocked consent'));
+   await moderator.call('adminSetStatus',{targetUid:blocked.uid,blocked:true,reason:'Blocco sintetico temporaneo.'});
+   await blocked.call('withdrawMatchingConsent');
+   const withdrawn = (await server.doc(`accounts/${blocked.uid}`).get()).data();
+   assert.equal(withdrawn.status,'blocked');
+   assert.ok(withdrawn.matchingConsent.withdrawnAt);
+   await moderator.call('adminSetStatus',{targetUid:blocked.uid,blocked:false,reason:'Ripristino sintetico.'});
+   assert.equal((await server.doc(`accounts/${blocked.uid}`).get()).get('status'),'pending');
+   assert.equal((await server.doc(`profiles/${blocked.uid}`).get()).get('visible'),false);
+   await assert.rejects(getDoc(doc(bob.db,'profiles',blocked.uid)),deniedByRules);
+  });
+  await t.test('consent withdrawal hides a profile and allows private rights requests', async () => {
+   const c = await client('rights');
+   await c.call('saveProfile',profile('Rights'));
+   await server.doc('betaDiscoverySlots/20').set({uid:c.uid});
+   const slot = doc(alice.db,'betaDiscoverySlots','20');
+   await c.call('likeProfile',{targetUid:alice.uid});
+   const match = await alice.call('likeProfile',{targetUid:c.uid});
+   assert.equal((await getDoc(slot)).get('uid'),c.uid);
+   await c.call('withdrawMatchingConsent');
+   const data = (await getDoc(doc(c.db,'accounts',c.uid))).data();
+   assert.equal(data.status,'pending');
+   assert.ok(data.matchingConsent.withdrawnAt);
+   await assert.rejects(getDoc(slot),deniedByRules);
+   await assert.rejects(getDoc(doc(alice.db,'likes',`${c.uid}~${alice.uid}`)),deniedByRules);
+   await assert.rejects(getDoc(doc(alice.db,'matches',match.matchId)),deniedByRules);
+   await assert.rejects(getDoc(doc(alice.db,'profiles',c.uid)),deniedByRules);
+   await assert.rejects(c.call('likeProfile',{targetUid:alice.uid}),denied);
+   await c.call('requestDataExport');
+   await c.call('requestDataExport');
+   assert.equal((await getDoc(doc(c.db,'privacyRequests',c.uid))).get('status'),'open');
+   await assert.rejects(getDoc(doc(alice.db,'privacyRequests',c.uid)),deniedByRules);
+   await c.call('saveProfile',profile('Rights'));
+   assert.equal((await getDoc(doc(c.db,'accounts',c.uid))).get('matchingConsent.withdrawnAt'),null);
+   assert.equal((await getDoc(slot)).get('uid'),c.uid);
+   assert.equal((await getDoc(doc(alice.db,'matches',match.matchId))).get('status'),'active');
+   await c.call('requestAccountDeletion');
+   await c.call('requestAccountDeletion');
+   assert.equal((await getDoc(doc(c.db,'deletionJobs',c.uid))).get('status'),'queued');
+   assert.equal((await server.doc(`profiles/${c.uid}`).get()).get('visible'),false);
+   await assert.rejects(getDoc(doc(c.db,'profiles',alice.uid)),deniedByRules);
+   await run(process.execPath,['admin-tools/scripts/privacy-export.mjs','--project','demo-easy-d8','--emulator','--uid',c.uid,'--close','--resolution','withdrawn','--apply']);
   });
   await t.test('admin deletion hides immediately; offline tool completes Auth and related data removal',async()=>{
    await moderator.call('adminRequestDeletion',{targetUid:bob.uid,reason:'Cancellazione di prova.',confirmation:bob.uid});
@@ -249,12 +403,85 @@ test('Firebase direct: real SDK, Auth tokens, Rules and offline administration',
    const legacyMatch=`${id}~${alice.uid}`;await server.doc(`blocks/${id}~${alice.uid}`).set({fromUid:id,toUid:alice.uid,participants:[id,alice.uid],createdAt:FieldValue.serverTimestamp()});await server.doc(`matches/${legacyMatch}`).set({members:[id,alice.uid],memberProfiles:{[id]:{name:'Legacy',age:30,city:'Osimo',imageUrl:''},[alice.uid]:{name:'Alice',age:30,city:'Osimo',imageUrl:''}},status:'blocked',lastMessage:'Old message',createdAt:FieldValue.serverTimestamp(),updatedAt:FieldValue.serverTimestamp()});
    const args=['admin-tools/scripts/migrate.mjs','--project','demo-easy-d8','--emulator'];await run(process.execPath,args,{env:process.env});assert.equal((await server.doc(`accounts/${id}`).get()).get('birthDate'),'1996-04-20');await run(process.execPath,[...args,'--apply'],{env:process.env});const a=(await server.doc(`accounts/${id}`).get()).data();assert.equal(a.schemaVersion,2);assert.equal(a.birthDate.toDate().toISOString().slice(0,10),'1996-04-20');assert.equal((await server.doc(`profiles/${id}`).get()).get('name'),'Legacy');assert.equal((await server.doc(`matches/${legacyMatch}`).get()).get('status'),'active');
    await server.doc(`betaInvites/${id}`).set({active:true});
-   const c=await client('legacy-container',true,false);await signInWithEmailAndPassword(c.auth,'legacy@example.test','Local-Only-Password!');await c.call('initializeAccount');await c.call('blockProfile',{targetUid:alice.uid,blocked:false});
-   await assert.rejects(getDoc(doc(c.db,'matches',legacyMatch)),deniedByRules);
+   const c=await client('legacy-container',true,false);await signInWithEmailAndPassword(c.auth,'legacy@example.test','Local-Only-Password!');await c.call('initializeAccount');
+   assert.equal((await getDoc(doc(c.db,'accounts',id))).get('status'),'pending');
+   await c.call('saveProfile',profile('Legacy'));
+   await c.call('blockProfile',{targetUid:alice.uid,blocked:false});
    await assert.rejects(getDocs(query(collection(c.db,'matches'),where('members','array-contains',id),limit(100))),deniedByRules);
-   assert.ok(!(await getDocs(matchFeed({...c,uid:id}))).docs.some(match => match.id === legacyMatch));
-   await server.doc(`matches/${legacyMatch}`).update({lastMessage:''});
+   assert.ok((await getDocs(matchFeed({...c,uid:id}))).docs.some(match => match.id === legacyMatch));
+   assert.equal((await server.doc(`matches/${legacyMatch}`).get()).get('memberProfiles'),undefined);
    await c.call('sendMessage',{matchId:legacyMatch,messageId:'migrated-message-0001',text:'Dopo la migrazione.'});assert.equal((await server.doc(`matches/${legacyMatch}/messages/migrated-message-0001`).get()).get('text'),'Dopo la migrazione.');
+  });
+  await t.test('trusted export reserves one writer and delivery unblocks deletion', async () => {
+   const subject = await client('privacy-owner');
+   await subject.call('saveProfile', profile('Privacy owner'));
+   await subject.call('requestDataExport');
+   await subject.call('requestAccountDeletion');
+   const privacy = server.doc(`privacyRequests/${subject.uid}`);
+   const job = server.doc(`deletionJobs/${subject.uid}`);
+   const invoke = (script, ...flags) => run(process.execPath, [`admin-tools/scripts/${script}.mjs`, '--project', 'demo-easy-d8', '--emulator', ...flags]);
+   const cleanup = () => invoke('cleanup', '--target', subject.uid, '--apply');
+   await assert.rejects(cleanup(), error => /attesa/.test(error.stdout));
+   await assert.rejects(invoke('set-admin', '--email', subject.email), error => /Account in eliminazione/.test(error.stderr));
+   assert.equal((await job.get()).get('status'), 'queued');
+   assert.equal((await server.doc(`accounts/${subject.uid}`).get()).get('role'), 'user');
+   assert.ok(await authServer.getUser(subject.uid));
+   const local = await mkdtemp(join(tmpdir(), 'easyd8-privacy-'));
+   try {
+    const outputs = ['first.json', 'second.json'].map(name => join(local, name));
+    const results = await Promise.allSettled(outputs.map(output => invoke('privacy-export', '--uid', subject.uid, '--output', output, '--apply')));
+    assert.equal(results.filter(result => result.status === 'fulfilled').length, 1);
+    const files = await readdir(local);
+    assert.equal(files.length, 1);
+    const file = join(local, files[0]);
+    if (process.platform !== 'win32') assert.equal((await stat(file)).mode & 0o777, 0o600);
+    assert.equal(JSON.parse(await readFile(file, 'utf8')).identity.uid, subject.uid);
+    assert.equal((await privacy.get()).get('status'), 'generated');
+    assert.equal((await privacy.get()).get('deliveredAt'), undefined);
+    await assert.rejects(cleanup(), error => /attesa/.test(error.stdout));
+    await invoke('privacy-export', '--uid', subject.uid, '--delivered', '--apply');
+    assert.ok((await privacy.get()).get('deliveredAt'));
+    const caseReference = randomUUID();
+    const report = server.doc('reports/privacy-owner-report');
+    const index = server.doc(`reportReferences/${caseReference}`);
+    await report.set({ fromUid: alice.uid, targetUid: subject.uid, caseReference, status: 'open' });
+    await index.set({ reportId: report.id, fromUid: alice.uid });
+    await cleanup();
+    assert.equal((await privacy.get()).exists, false);
+    assert.equal((await report.get()).exists, false);
+    assert.equal((await index.get()).exists, false);
+    assert.deepEqual(Object.keys((await job.get()).data()).sort(), ['completedAt', 'createdAt', 'status']);
+    await assert.rejects(authServer.getUser(subject.uid), error => error.code === 'auth/user-not-found');
+   } finally { await rm(local, { recursive: true, force: true }); }
+  });
+  await t.test('privacy retention is preview-first and leaves unresolved rights and holds intact', async () => {
+   const old = AdminTimestamp.fromMillis(Date.now() - 100 * 86_400_000);
+   const caseReference = randomUUID();
+   const report = server.doc('reports/expired-privacy-report');
+   const index = server.doc(`reportReferences/${caseReference}`);
+   const hold = server.doc('caseHolds/retention-check');
+   const audit = server.doc('adminAudit/legacy-reason');
+   const legacy = server.doc('privacyRequests/legacy-undelivered');
+   const confirmed = server.doc('privacyRequests/delivered-old');
+   const batch = server.batch();
+   batch.set(report, { status: 'resolved', reviewedAt: old, caseReference });
+   batch.set(index, { reportId: report.id, fromUid: alice.uid });
+   batch.set(hold, { note: 'Nota fittizia per la prova', reviewAt: old });
+   batch.set(audit, { reason: 'Dettaglio fittizio precedente', createdAt: FieldValue.serverTimestamp() });
+   batch.set(legacy, { status: 'complete', completedAt: old, updatedAt: old });
+   batch.set(confirmed, { status: 'complete', deliveredAt: old, updatedAt: old });
+   await batch.commit();
+   const args = ['admin-tools/scripts/privacy-retention.mjs', '--project', 'demo-easy-d8', '--emulator'];
+   await run(process.execPath, args);
+   assert.ok((await report.get()).exists);
+   await run(process.execPath, [...args, '--apply']);
+   assert.equal((await report.get()).exists, false);
+   assert.equal((await index.get()).exists, false);
+   assert.ok((await hold.get()).exists);
+   assert.ok((await audit.get()).exists);
+   assert.equal((await audit.get()).get('reason'), undefined);
+   assert.ok((await legacy.get()).exists);
+   assert.equal((await confirmed.get()).exists, false);
   });
  } finally {await Promise.all(apps.map(deleteApp));await server.terminate();await deleteAdmin(adminApp);}
 });

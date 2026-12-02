@@ -1,6 +1,7 @@
 import { getApp, getApps, initializeApp } from "firebase/app";
 import { connectAuthEmulator, getAuth } from "firebase/auth";
 import { connectFirestoreEmulator, getFirestore } from "firebase/firestore";
+import { connectFirestoreEmulator as connectLookupEmulator, getFirestore as getLookupFirestore } from "firebase/firestore/lite";
 import { initializeAppCheck, ReCaptchaEnterpriseProvider } from "firebase/app-check";
 import { Capacitor } from "@capacitor/core";
 
@@ -14,7 +15,6 @@ const config = {
   appId: import.meta.env.VITE_FIREBASE_APP_ID || (emulator ? "demo-app-id" : ""),
 };
 export const isFirebaseConfigured = Boolean(config.apiKey && config.authDomain && config.projectId && config.appId);
-export const hasPartialFirebaseConfig = !isFirebaseConfigured && Object.values(config).some(Boolean);
 export const usingEmulators = emulator;
 let services: ReturnType<typeof createServices> | undefined;
 function createServices() {
@@ -24,14 +24,16 @@ function createServices() {
   const auth = getAuth(app);
   auth.languageCode = "it";
   const db = getFirestore(app); // Memory cache: no persistent copies of chats on this device.
+  const lookupDb = getLookupFirestore(app); // Exact server reads for eligibility after a revision.
   let appCheck: ReturnType<typeof initializeAppCheck> | undefined;
   if (emulator) {
     const host = import.meta.env.VITE_FIREBASE_EMULATOR_HOST || "127.0.0.1";
     connectAuthEmulator(auth, `http://${host}:9099`, { disableWarnings: true });
     connectFirestoreEmulator(db, host, 8180);
+    connectLookupEmulator(lookupDb, host, 8180);
   } else if (import.meta.env.VITE_FIREBASE_APP_CHECK_SITE_KEY && !Capacitor.isNativePlatform()) {
     appCheck = initializeAppCheck(app, { provider: new ReCaptchaEnterpriseProvider(import.meta.env.VITE_FIREBASE_APP_CHECK_SITE_KEY), isTokenAutoRefreshEnabled: true });
   }
-  return { app, auth, db, appCheck };
+  return { app, auth, db, lookupDb, appCheck };
 }
 export function firebaseServices() { return services ??= createServices(); }

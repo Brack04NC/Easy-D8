@@ -1,5 +1,8 @@
 node_modules/
 dist/
+dist-beta/
+.dist-beta-*/
+.beta-release-approval.json
 .env
 .env.*
 !.env.example

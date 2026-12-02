@@ -10,15 +10,21 @@
     "build": "tsc",
     "admin": "node scripts/set-admin.mjs",
     "beta:invite": "node scripts/beta-invite.mjs",
+    "case:hold": "node scripts/case-hold.mjs",
     "cleanup": "node scripts/cleanup.mjs",
+    "privacy:export": "node scripts/privacy-export.mjs",
+    "retention:privacy": "node scripts/privacy-retention.mjs",
     "seed:emulator": "node scripts/seed-emulator.mjs",
     "migrate": "node scripts/migrate.mjs"
   },
   "dependencies": {
-    "firebase-admin": "14.5.0"
+    "firebase-admin": "14.5.1"
   },
   "devDependencies": {
     "@types/node": "22.19.19",
     "typescript": "5.9.3"
+  },
+  "overrides": {
+    "websocket-driver": "0.8.3"
   }
 }

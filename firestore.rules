@@ -1,4 +1,10 @@
 rules_version = '2';
+// accounts/{uid}: private schema-2 account, current terms and private matching consent.
+// profiles/{uid}: schema-3 discoverable profile with a bundled avatar ID.
+// betaInvites/{uid}, betaDirectory/current: trusted invitations and private roster.
+// betaDiscoverySlots/{slot}, betaDiscovery/current: gated candidate pointers and a shared revision timestamp.
+// matches/{id}: schema-3 participant metadata. Message text lives in its subcollection.
+// reports/{id}, privacyRequests/{uid}, deletionJobs/{uid}: moderation and private requests.
 service cloud.firestore {
   match /databases/{database}/documents {
     function verified() {
@@ -9,9 +15,23 @@ service cloud.firestore {
     function betaUser() { return verified() && invited(request.auth.uid); }
     function account(id) { return get(/databases/$(database)/documents/accounts/$(id)).data; }
     function afterAccount(id) { return getAfter(/databases/$(database)/documents/accounts/$(id)).data; }
-    function usable() { return betaUser() && account(request.auth.uid).schemaVersion == 2 && account(request.auth.uid).status in ['pending', 'active']; }
-    function active() { return usable() && account(request.auth.uid).status == 'active' && (account(request.auth.uid).profileComplete || account(request.auth.uid).role == 'admin'); }
-    function admin() { return active() && request.auth.token.admin == true && account(request.auth.uid).role == 'admin'; }
+    function usable() {
+      let a = account(request.auth.uid);
+      return betaUser() && a.schemaVersion == 2 && a.status in ['pending','active'];
+    }
+    function currentConsent(a) {
+      let c = a.get('matchingConsent', {});
+      return a.get('communityVersion', '') == '2' && a.get('communityAcceptedAt', null) is timestamp
+        && c.get('version','') == '1' && c.get('acceptedAt',null) is timestamp && c.get('withdrawnAt',false) == null;
+    }
+    function consentedProfile(a) { return a.profileComplete && currentConsent(a); }
+    function matchingAccount(a) { return a.schemaVersion == 2 && a.status == 'active' && consentedProfile(a); }
+    function matchingUser() { return betaUser() && matchingAccount(account(request.auth.uid)); }
+    function active() {
+      let a = account(request.auth.uid);
+      return betaUser() && a.schemaVersion == 2 && a.status == 'active' && (a.role == 'admin' || consentedProfile(a));
+    }
+    function admin() { return verified() && request.auth.token.get('admin',false) == true && active() && account(request.auth.uid).role == 'admin'; }
     function bounded(max) { return request.query.limit != null && request.query.limit <= max; }
     function own(id) { return verified() && request.auth.uid == id; }
     function adultAge(birth) {
@@ -34,31 +54,72 @@ service cloud.firestore {
     function quotaData(d, maximum) {
       return d.keys().hasAll(['count','windowStartedAt','operationId','updatedAt']) && d.keys().hasOnly(['count','windowStartedAt','operationId','updatedAt'])
         && d.count is int && d.count >= 1 && d.count <= maximum && d.windowStartedAt is timestamp
-        && d.updatedAt == request.time && d.operationId is string && d.operationId.size() <= 350;
+        && d.updatedAt == request.time && d.operationId is string && d.operationId.size() <= 500;
     }
     function unblocked(a,b) {
       return !exists(/databases/$(database)/documents/blocks/$(a + '~' + b)) && !exists(/databases/$(database)/documents/blocks/$(b + '~' + a));
     }
     function interact(target) {
-      let p = get(/databases/$(database)/documents/profiles/$(target)).data;
-      let me = get(/databases/$(database)/documents/profiles/$(request.auth.uid)).data;
-      return active() && target != request.auth.uid && p.status == 'active' && p.visible && me.status == 'active' && me.visible
-        && unblocked(request.auth.uid,target) && invited(target);
+      let peer = account(target);
+      return matchingUser() && target != request.auth.uid && account(request.auth.uid).preferences.visible
+        && matchingAccount(peer) && peer.preferences.visible && unblocked(request.auth.uid,target) && invited(target);
     }
-    function profileData(p, id) {
-      let a = afterAccount(id);
-      return p.keys().hasAll(['name','age','bio','city','gender','intentions','imageUrl','visible','status','verified','createdAt','updatedAt'])
-        && p.keys().hasOnly(['name','age','bio','city','gender','intentions','imageUrl','visible','status','verified','createdAt','updatedAt'])
+    function discoveryChanged(old, next) {
+      let wasActive = matchingAccount(old);
+      let isActive = matchingAccount(next);
+      return wasActive != isActive || (isActive && old.preferences.visible != next.preferences.visible);
+    }
+    function discoverySynced(old, next, changed) {
+      return !changed.hasAny(['status','preferences','profileComplete','communityVersion','communityAcceptedAt','matchingConsent'])
+        || !discoveryChanged(old,next)
+        || getAfter(/databases/$(database)/documents/betaDiscovery/current).data.updatedAt == request.time;
+    }
+    function discoverySignal(d) {
+      return d.keys().hasOnly(['updatedAt']) && d.updatedAt == request.time
+        && (admin() || (betaUser() && discoveryChanged(account(request.auth.uid),afterAccount(request.auth.uid))));
+    }
+    function discoverable(target) {
+      let peer = account(target);
+      return target != request.auth.uid && matchingAccount(peer) && peer.preferences.visible
+        && invited(target) && unblocked(request.auth.uid,target);
+    }
+    function publishedProfile(p) {
+      return p.schemaVersion == 3 && p.visible == true && p.status == 'active' && p.age >= 18 && p.age <= 99;
+    }
+    function profileState(p, a) {
+      return p.status == a.status && p.visible == (matchingAccount(a) && a.preferences.visible);
+    }
+    function validProfileAge(p, a) { return validBirth(a.birthDate) && p.age == adultAge(a.birthDate) && p.age is int; }
+    function profileData(p, a) {
+      let fields = ['schemaVersion','name','age','bio','city','gender','intentions','avatarId','visible','status','verified','createdAt','updatedAt'];
+      return p.keys().hasAll(fields) && p.keys().hasOnly(fields) && p.schemaVersion == 3
         && p.name is string && p.name.size() >= 2 && p.name.size() <= 40 && p.bio is string && p.bio.size() <= 600
-        && p.city is string && p.city.size() >= 2 && p.city.size() <= 80 && gender(p.gender) && intentions(p.intentions,true)
-        && p.imageUrl is string && p.imageUrl.size() <= 1500 && (p.imageUrl == '' || p.imageUrl.matches('https://[^\\s/@]+(/[^\\s]*)?'))
-        && validBirth(a.birthDate) && p.age == adultAge(a.birthDate) && p.age is int && p.verified == false
-        && a.profileComplete == true && p.status == a.status && p.visible == (a.status == 'active' && a.preferences.visible)
-        && p.updatedAt == request.time;
+        && p.city is string && p.city.size() >= 2 && p.city.size() <= 80 && gender(p.gender) && intentions(p.intentions,false)
+        && p.avatarId in ['violet','rose','blue','green'] && validProfileAge(p,a) && p.verified == false
+        && a.profileComplete == true && profileState(p,a) && p.createdAt is timestamp && p.updatedAt == request.time;
     }
     function profileSynced(id, a) {
-      return !a.profileComplete || (getAfter(/databases/$(database)/documents/profiles/$(id)).data.status == a.status
-        && getAfter(/databases/$(database)/documents/profiles/$(id)).data.visible == (a.status == 'active' && a.preferences.visible));
+      return !a.profileComplete || profileState(getAfter(/databases/$(database)/documents/profiles/$(id)).data, a);
+    }
+    function ownProfileEdit(d, a, changed) {
+      return usable()
+        && (changed.hasOnly(['status','age','visible','updatedAt'])
+          ? profileState(d,a) && (!changed.hasAny(['age']) || validProfileAge(d,a))
+          : changed.hasOnly(['schemaVersion','name','age','bio','city','gender','intentions','avatarId','imageUrl','visible','status','verified','updatedAt'])
+            && d.get('verified',null) == false && spent('profile','profile') && profileData(d,a));
+    }
+    function updateProfile(id) {
+      let d = request.resource.data;
+      let old = resource.data;
+      let changed = d.diff(old).affectedKeys();
+      let a = afterAccount(id);
+      return d.get('createdAt',null) == old.get('createdAt',null) && d.updatedAt == request.time
+        && (own(id)
+          ? (d.status == 'deleting'
+            ? changed.hasOnly(['status','visible','updatedAt']) && profileState(d,a) && selfDeleting(id,account(id),a)
+            : ownProfileEdit(d,a,changed))
+          : changed.hasOnly(['status','visible','updatedAt']) && admin() && account(id).role != 'admin'
+            && spent('adminWrite',id) && profileState(d,a));
     }
     function initialAccount(d, id) {
       return own(id) && invited(id) && !exists(/databases/$(database)/documents/deletionJobs/$(id))
@@ -68,19 +129,61 @@ service cloud.firestore {
         && d.emailVerified == (request.auth.token.email_verified == true) && d.role == 'user' && d.status == 'pending' && d.profileComplete == false
         && preferences(d.preferences) && created(d);
     }
-    function accountEdit(id) {
+    function acceptedProfile(d, old, changed, id) {
+      let p = getAfter(/databases/$(database)/documents/profiles/$(id)).data;
+      return changed.hasOnly(['birthDate','profileComplete','status','preferences','communityAcceptedAt','communityVersion','matchingConsent','updatedAt'])
+        && spent('profile','profile') && validBirth(d.birthDate) && (!('birthDate' in old) || d.birthDate == old.birthDate)
+        && d.profileComplete == true && d.status == 'active' && d.preferences.diff(old.preferences).affectedKeys().hasOnly(['visible'])
+        && currentConsent(d) && d.matchingConsent.keys().hasOnly(['version','acceptedAt','withdrawnAt'])
+        && d.communityAcceptedAt == (old.get('communityVersion','') == '2' ? old.communityAcceptedAt : request.time)
+        && d.matchingConsent.acceptedAt == (currentConsent(old) ? old.matchingConsent.acceptedAt : request.time)
+        && p.schemaVersion == 3 && p.updatedAt == request.time && p.status == 'active' && p.visible == d.preferences.visible;
+    }
+    function withdrawnConsent(d, old, changed, id) {
+      return own(id) && invited(id) && old.schemaVersion == 2 && old.status in ['active','blocked']
+        && currentConsent(old) && changed.hasOnly(['matchingConsent','status','updatedAt']) && d.updatedAt == request.time
+        && d.matchingConsent.diff(old.matchingConsent).affectedKeys().hasOnly(['withdrawnAt'])
+        && d.matchingConsent.withdrawnAt == request.time
+        && d.status == (old.status == 'blocked' || old.role == 'admin' ? old.status : 'pending')
+        && profileSynced(id,d);
+    }
+    function basicAccountEdit(d, old, changed, id) {
+      return changed.hasOnly(['email','emailLower','emailVerified','status','updatedAt'])
+        && d.email == request.auth.token.email && d.emailLower == request.auth.token.email.lower() && d.emailVerified == true
+        && d.status == ((d.role == 'admin' || consentedProfile(d)) ? 'active' : 'pending')
+        && (d.status == old.status || profileSynced(id,d));
+    }
+    function accountEdit(id, d, old, changed) {
+      return own(id) && invited(id) && old.schemaVersion == 2 && old.status in ['pending','active']
+        && d.updatedAt == request.time && preferences(d.preferences)
+        && (changed.hasAny(['birthDate','profileComplete','communityAcceptedAt','communityVersion','matchingConsent'])
+          ? acceptedProfile(d,old,changed,id)
+          : (basicAccountEdit(d,old,changed,id)
+            || (changed.hasOnly(['preferences','updatedAt'])
+              && ((spent('profile','preferences') && (d.preferences.visible == old.preferences.visible || profileSynced(id,d)))
+                || acceptedProfile(d,old,changed,id)))));
+    }
+    function updateAccount(id) {
       let d = request.resource.data;
       let old = resource.data;
       let changed = d.diff(old).affectedKeys();
-      return own(id) && usable() && d.schemaVersion == 2 && d.updatedAt == request.time && preferences(d.preferences) && profileSynced(id,d)
-        && ((changed.hasOnly(['email','emailLower','emailVerified','status','updatedAt']) && d.email == request.auth.token.email
-          && d.emailLower == request.auth.token.email.lower() && d.emailVerified == (request.auth.token.email_verified == true)
-          && d.status == ((verified() && (d.profileComplete || d.role == 'admin')) ? 'active' : 'pending'))
-        || (verified() && spent('profile','profile') && changed.hasOnly(['birthDate','profileComplete','status','preferences','communityAcceptedAt','communityVersion','updatedAt'])
-          && validBirth(d.birthDate) && (!('birthDate' in old) || d.birthDate == old.birthDate) && d.profileComplete == true && d.status == 'active'
-          && d.preferences.diff(old.preferences).affectedKeys().hasOnly(['visible']) && d.communityVersion == '1'
-          && d.communityAcceptedAt == old.get('communityAcceptedAt',request.time))
-        || (spent('profile','preferences') && changed.hasOnly(['preferences','updatedAt'])));
+      return discoverySynced(old,d,changed) && (changed.hasAny(['lastAdminActionId'])
+        ? moderation(id)
+        : (d.status == 'deleting' ? selfDeletion(id)
+          : (changed.hasAny(['matchingConsent']) && d.get('matchingConsent',{}).get('withdrawnAt',false) == request.time
+            ? withdrawnConsent(d,old,changed,id)
+            : accountEdit(id,d,old,changed))));
+    }
+    function selfDeleting(id, old, d) {
+      let job = getAfter(/databases/$(database)/documents/deletionJobs/$(id)).data;
+      return own(id) && invited(id) && old.schemaVersion == 2 && old.role == 'user' && old.status in ['pending','active','blocked']
+        && d.diff(old).affectedKeys().hasOnly(['status','updatedAt']) && d.status == 'deleting' && d.updatedAt == request.time
+        && job.targetUid == id && job.requestedBy == id && job.status == 'queued' && job.createdAt == request.time;
+    }
+    function selfDeletion(id) {
+      let p = /databases/$(database)/documents/profiles/$(id);
+      return selfDeleting(id,resource.data,request.resource.data)
+        && (!exists(p) || profileState(getAfter(p).data,request.resource.data));
     }
     function moderation(id) {
       let d = request.resource.data;
@@ -89,37 +192,142 @@ service cloud.firestore {
       return admin() && id != request.auth.uid && old.role != 'admin' && spent('adminWrite',id)
         && d.diff(old).affectedKeys().hasOnly(['status','moderationReason','moderatedAt','lastAdminActionId','updatedAt'])
         && d.moderationReason is string && d.moderationReason.size() >= 5 && d.moderationReason.size() <= 500 && d.moderatedAt == request.time && d.updatedAt == request.time
-        && audit.actorUid == request.auth.uid && audit.targetUid == id && audit.reason == d.moderationReason && audit.createdAt == request.time
+        && audit.actorUid == request.auth.uid && audit.targetUid == id && audit.createdAt == request.time
         && profileSynced(id,d)
         && ((old.status != 'deleting' && audit.action == 'block' && d.status == 'blocked')
-          || (old.status != 'deleting' && audit.action == 'unblock' && invited(id) && d.status == ((old.emailVerified && old.profileComplete) ? 'active' : 'pending'))
+          || (old.status != 'deleting' && audit.action == 'unblock' && invited(id) && d.status == ((old.emailVerified && consentedProfile(old)) ? 'active' : 'pending'))
           || (audit.action == 'delete-request' && d.status == 'deleting' && getAfter(/databases/$(database)/documents/deletionJobs/$(id)).data.status == 'queued'));
     }
     function matchPath(id) { return id.matches('^' + request.auth.uid + '~[A-Za-z0-9_-]{1,128}$') || id.matches('^[A-Za-z0-9_-]{1,128}~' + request.auth.uid + '$'); }
-    function openMatch(m) {
+    function validMatchId(id) { return id is string && id.matches('^[A-Za-z0-9_-]{1,128}~[A-Za-z0-9_-]{1,128}$'); }
+    function readableInterest(id) {
+      let pair = id.split('~');
+      let me = request.auth.uid;
+      let other = pair[0] == me ? pair[1] : pair[0];
+      return matchPath(id) && interact(other)
+        && (pair[0] == me || exists(/databases/$(database)/documents/likes/$(me + '~' + other)));
+    }
+    function validMessageId(id) { return id is string && id.matches('^[A-Za-z0-9_-]{16,80}$'); }
+    function participant(m) { return m.members is list && m.members.size() == 2 && request.auth.uid in m.members; }
+    function peerAllowed(m) {
       let other = m.members[0] == request.auth.uid ? m.members[1] : m.members[0];
-      return request.auth.uid in m.members && m.members.size() == 2 && m.status == 'active' && m.lastMessage == ''
-        && unblocked(request.auth.uid, other) && account(other).status == 'active' && invited(other);
+      return participant(m) && unblocked(request.auth.uid,other) && matchingAccount(account(other)) && invited(other);
     }
     function chatAllowed(matchId) {
-      return active() && openMatch(get(/databases/$(database)/documents/matches/$(matchId)).data);
+      let m = get(/databases/$(database)/documents/matches/$(matchId)).data;
+      return matchingUser() && m.schemaVersion == 3 && m.status == 'active' && peerAllowed(m);
     }
-    function summary(p) { return {'name':p.name,'age':p.age,'city':p.city,'imageUrl':p.imageUrl}; }
     function validMatch(id, m) {
       let a = m.members[0]; let b = m.members[1];
-      return m.keys().hasAll(['members','memberProfiles','status','lastMessage','lastMessageId','createdAt','updatedAt'])
-        && m.keys().hasOnly(['members','memberProfiles','status','lastMessage','lastMessageId','createdAt','updatedAt'])
-        && m.members is list && m.members.size() == 2 && a is string && b is string && a < b && id == a + '~' + b
-        && request.auth.uid in m.members && interact(request.auth.uid == a ? b : a)
+      let fields = ['schemaVersion','members','status','lastMessageId','createdAt','updatedAt'];
+      return m.keys().hasAll(fields) && m.keys().hasOnly(fields) && m.schemaVersion == 3
+        && participant(m) && a is string && b is string && a < b && id == a + '~' + b
+        && interact(request.auth.uid == a ? b : a)
         && getAfter(/databases/$(database)/documents/likes/$(a + '~' + b)).data.fromUid == a
         && getAfter(/databases/$(database)/documents/likes/$(a + '~' + b)).data.toUid == b
         && getAfter(/databases/$(database)/documents/likes/$(b + '~' + a)).data.fromUid == b
         && getAfter(/databases/$(database)/documents/likes/$(b + '~' + a)).data.toUid == a
-        && m.memberProfiles.keys().hasAll([a,b]) && m.memberProfiles.keys().hasOnly([a,b]) && m.memberProfiles[a] == summary(get(/databases/$(database)/documents/profiles/$(a)).data) && m.memberProfiles[b] == summary(get(/databases/$(database)/documents/profiles/$(b)).data)
-        && m.status == 'active' && m.lastMessage == '' && m.lastMessageId == '' && created(m);
+        && m.status == 'active' && m.lastMessageId == '' && created(m);
+    }
+    function closedMatch(d) {
+      return d.diff(resource.data).affectedKeys().hasOnly(['status','updatedAt']) && d.updatedAt == request.time
+        && resource.data.schemaVersion == 3 && resource.data.status == 'active' && matchingUser() && peerAllowed(resource.data);
+    }
+    function sentMessageMetadata(id, d) {
+      let m = getAfter(/databases/$(database)/documents/matches/$(id)/messages/$(d.lastMessageId)).data;
+      return chatAllowed(id) && d.diff(resource.data).affectedKeys().hasOnly(['lastMessageId','updatedAt'])
+        && d.updatedAt == request.time && validMessageId(d.lastMessageId)
+        && m.senderUid == request.auth.uid && m.createdAt == request.time
+        && spent('messages',id + '/' + d.lastMessageId);
+    }
+    function validMessage(id, messageId, d) {
+      let m = getAfter(/databases/$(database)/documents/matches/$(id)).data;
+      return chatAllowed(id) && validMessageId(messageId) && d.keys().hasOnly(['senderUid','text','createdAt'])
+        && d.senderUid == request.auth.uid && d.text is string && d.text.size() >= 1 && d.text.size() <= 2000
+        && d.createdAt == request.time && spent('messages',id + '/' + messageId)
+        && m.status == 'active' && m.lastMessageId == messageId && m.updatedAt == request.time;
+    }
+    function reportPath(matchId, messageId, reporter) {
+      return /databases/$(database)/documents/reports/$(matchId + '~' + messageId + '~' + reporter);
+    }
+    function reportNamesMessage(d, matchId, messageId, reporter, sender) {
+      return d.fromUid == reporter && d.targetUid == sender && reporter != sender
+        && d.get('matchId','') == matchId && d.get('messageId','') == messageId;
+    }
+    function openReport(matchId, messageId, reporter, sender) {
+      let p = reportPath(matchId,messageId,reporter);
+      return exists(p) && get(p).data.status == 'open' && reportNamesMessage(get(p).data,matchId,messageId,reporter,sender);
+    }
+    function reportedMessage(matchId, messageId) {
+      let m = get(/databases/$(database)/documents/matches/$(matchId)).data;
+      let sender = resource.data.senderUid;
+      return m.members.size() == 2 && sender in m.members
+        && openReport(matchId,messageId,m.members[0] == sender ? m.members[1] : m.members[0],sender);
+    }
+    function reviewedMessage(matchId, messageId, reporter, sender) {
+      let p = reportPath(matchId,messageId,reporter);
+      let d = getAfter(p).data;
+      return existsAfter(p) && d.status == 'resolved' && d.reviewedBy == request.auth.uid
+        && d.reviewedAt == request.time && d.hideMessage == true
+        && reportNamesMessage(d,matchId,messageId,reporter,sender);
+    }
+    function hiddenMessage(matchId, messageId, d) {
+      let m = get(/databases/$(database)/documents/matches/$(matchId)).data;
+      let sender = resource.data.senderUid;
+      return admin() && !('hiddenAt' in resource.data) && d.diff(resource.data).affectedKeys().hasOnly(['text','hiddenAt'])
+        && d.text == '' && d.hiddenAt == request.time && m.members.size() == 2 && sender in m.members
+        && reviewedMessage(matchId,messageId,m.members[0] == sender ? m.members[1] : m.members[0],sender);
+    }
+    function validMessageReport(id, d) {
+      let m = get(/databases/$(database)/documents/matches/$(d.matchId)).data;
+      let message = get(/databases/$(database)/documents/matches/$(d.matchId)/messages/$(d.messageId)).data;
+      return validMatchId(d.matchId) && validMessageId(d.messageId) && id == d.matchId + '~' + d.messageId + '~' + request.auth.uid
+        && participant(m) && d.targetUid in m.members && message.senderUid == d.targetUid
+        && !('hiddenAt' in message);
+    }
+    function validCaseReference(id) {
+      return id is string && id.matches('^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$');
+    }
+    function reservedCaseReference(reportId, reference) {
+      let p = /databases/$(database)/documents/reportReferences/$(reference);
+      return validCaseReference(reference) && !exists(p)
+        && getAfter(p).data.reportId == reportId && getAfter(p).data.fromUid == request.auth.uid;
+    }
+    function validReport(id, d) {
+      let required = ['fromUid','targetUid','category','reason','status','createdAt','caseReference'];
+      return usable() && d.keys().hasAll(required) && d.keys().hasOnly(required.concat(['matchId','messageId']))
+        && d.fromUid == request.auth.uid && d.targetUid is string && d.targetUid.matches('^[A-Za-z0-9_-]{1,128}$')
+        && d.targetUid != request.auth.uid && account(d.targetUid).status in ['active','pending','blocked']
+        && d.category in ['content','harassment','intimate','minor','scam','other'] && d.reason is string && d.reason.size() <= 1000
+        && d.status == 'open' && d.createdAt == request.time && spent('reports',id)
+        && ((d.keys().hasAll(['matchId','messageId']) && validMessageReport(id,d))
+          || (!d.keys().hasAny(['matchId','messageId']) && matchingUser()))
+        && reservedCaseReference(id,d.caseReference);
+    }
+    function reviewHidesMessage(d) {
+      let m = getAfter(/databases/$(database)/documents/matches/$(d.matchId)/messages/$(d.messageId)).data;
+      return d.status == 'resolved' && validMatchId(d.matchId) && validMessageId(d.messageId)
+        && m.senderUid == d.targetUid && m.text == '' && m.hiddenAt == request.time;
+    }
+    function validReview(d) {
+      return admin() && resource.data.status == 'open'
+        && d.diff(resource.data).affectedKeys().hasOnly(['status','resolution','reviewedBy','reviewedAt','hideMessage'])
+        && d.status in ['resolved','dismissed'] && d.reviewedBy == request.auth.uid && d.reviewedAt == request.time
+        && d.resolution is string && d.resolution.size() >= 5 && d.resolution.size() <= 500 && d.hideMessage is bool
+        && (!d.hideMessage || reviewHidesMessage(d));
     }
     match /betaInvites/{id} {
       allow get: if own(id);
+    }
+    match /betaDiscovery/current {
+      allow get: if matchingUser();
+      allow create, update: if discoverySignal(request.resource.data);
+    }
+    match /betaDiscoverySlots/{id} {
+      allow get: if id.matches('^([1-9]|1[0-9]|20)$') && matchingUser()
+        && resource.data.keys().hasOnly(['uid']) && resource.data.uid is string
+        && discoverable(resource.data.uid)
+        && publishedProfile(get(/databases/$(database)/documents/profiles/$(resource.data.uid)).data);
     }
     match /rateLimits/{id}/actions/{action} {
       allow get: if own(id) && usable();
@@ -132,84 +340,107 @@ service cloud.firestore {
       allow get: if (own(id) && invited(id)) || admin();
       allow list: if admin() && bounded(25);
       allow create: if initialAccount(request.resource.data,id);
-      allow update: if accountEdit(id) || moderation(id);
+      allow update: if updateAccount(id);
       match /{kind}/{target} {
-        allow read: if active() && own(id) && kind in ['saved','passes'];
-        allow create, update: if active() && own(id) && kind in ['saved','passes'] && target != id && spent('interactions',kind + '/' + target)
-          && request.resource.data.keys().hasOnly(['targetUid','createdAt']) && request.resource.data.targetUid == target && request.resource.data.createdAt == request.time && (kind == 'passes' || interact(target));
+        allow read: if matchingUser() && own(id) && kind in ['saved','passes'];
+        allow create, update: if matchingUser() && own(id) && kind in ['saved','passes'] && target != id && spent('interactions',kind + '/' + target)
+          && request.resource.data.keys().hasOnly(['targetUid','createdAt']) && request.resource.data.targetUid == target && request.resource.data.createdAt == request.time
+          && (kind == 'passes' ? account(target).status in ['pending','active','blocked'] : interact(target));
         allow delete: if active() && own(id) && (kind == 'passes' || (kind == 'saved' && spent('interactions','saved/' + target)));
       }
     }
     match /profiles/{id} {
       allow get: if (own(id) && invited(id)) || admin()
-        || (active() && resource.data.visible && resource.data.status == 'active' && resource.data.age >= 18 && resource.data.age <= 99
-          && unblocked(request.auth.uid, id) && invited(id));
-      allow list: if bounded(50) && (admin() || (active() && resource.data.visible && resource.data.status == 'active' && resource.data.age >= 18 && resource.data.age <= 99));
-      allow create: if own(id) && verified() && usable() && spent('profile','profile') && profileData(request.resource.data,id) && request.resource.data.createdAt == request.time;
-      allow update: if (own(id) && usable() && profileData(request.resource.data,id) && request.resource.data.createdAt == resource.data.createdAt
-          && ((verified() && (spent('profile','profile') || (spent('profile','preferences') && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['visible','updatedAt']))))
-            || request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status','age','visible','updatedAt'])))
-        || (admin() && id != request.auth.uid && account(id).role != 'admin' && spent('adminWrite',id)
-          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status','visible','updatedAt']) && request.resource.data.updatedAt == request.time
-          && request.resource.data.status == afterAccount(id).status && request.resource.data.visible == (afterAccount(id).status == 'active' && afterAccount(id).preferences.visible));
+        || (matchingUser() && publishedProfile(resource.data) && discoverable(id));
+      allow create: if own(id) && usable() && spent('profile','profile')
+        && profileData(request.resource.data,afterAccount(id)) && request.resource.data.createdAt == request.time;
+      allow update: if updateProfile(id);
     }
     match /likes/{id} {
-      allow get: if active() && matchPath(id);
-      allow create, update: if active() && request.resource.data.keys().hasOnly(['fromUid','toUid','createdAt']) && request.resource.data.fromUid == request.auth.uid
+      allow get: if verified() && validMatchId(id) && readableInterest(id);
+      allow create: if request.resource.data.keys().hasOnly(['fromUid','toUid','createdAt']) && request.resource.data.fromUid == request.auth.uid
         && id == request.auth.uid + '~' + request.resource.data.toUid && interact(request.resource.data.toUid)
         && spent('interactions','like/' + request.resource.data.toUid) && request.resource.data.createdAt == request.time;
     }
     match /matches/{id} {
-      allow get: if active() && matchPath(id)
-        && (!exists(/databases/$(database)/documents/matches/$(id)) || openMatch(resource.data));
-      // Match lists only expose metadata. Message text lives in the protected subcollection.
-      allow list: if active() && bounded(100) && request.auth.uid in resource.data.members && resource.data.lastMessage == '';
-      allow create: if active() && validMatch(id,request.resource.data);
-      allow update: if chatAllowed(id) && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['lastMessageId','updatedAt']) && request.resource.data.updatedAt == request.time
-        && getAfter(/databases/$(database)/documents/matches/$(id)/messages/$(request.resource.data.lastMessageId)).data.senderUid == request.auth.uid
-        && getAfter(/databases/$(database)/documents/matches/$(id)/messages/$(request.resource.data.lastMessageId)).data.createdAt == request.time
-        && spent('messages',id + '/' + request.resource.data.lastMessageId);
+      allow get: if matchingUser() && matchPath(id)
+        && (!exists(/databases/$(database)/documents/matches/$(id)) || (resource.data.schemaVersion == 3 && peerAllowed(resource.data)));
+      // Queries expose schema-3 match metadata. All message text is separately authorized.
+      allow list: if matchingUser() && bounded(100) && request.auth.uid in resource.data.members && resource.data.schemaVersion == 3;
+      allow create: if validMatch(id,request.resource.data);
+      allow update: if request.resource.data.status == 'closed'
+        ? closedMatch(request.resource.data)
+        : sentMessageMetadata(id,request.resource.data);
       match /messages/{messageId} {
-        allow get: if chatAllowed(id);
+        allow get: if chatAllowed(id) || (admin() && reportedMessage(id,messageId));
         allow list: if bounded(100) && chatAllowed(id);
-        allow create: if chatAllowed(id) && messageId.matches('^[A-Za-z0-9_-]{16,80}$') && request.resource.data.keys().hasOnly(['senderUid','text','createdAt'])
-          && request.resource.data.senderUid == request.auth.uid && request.resource.data.text is string && request.resource.data.text.size() >= 1 && request.resource.data.text.size() <= 2000
-          && request.resource.data.createdAt == request.time && spent('messages',id + '/' + messageId)
-          && getAfter(/databases/$(database)/documents/matches/$(id)).data.lastMessageId == messageId;
+        allow create: if validMessage(id,messageId,request.resource.data);
+        allow update: if hiddenMessage(id,messageId,request.resource.data);
       }
     }
     match /blocks/{id} {
-      allow get: if active() && matchPath(id);
-      allow list: if active() && request.auth.uid in resource.data.participants;
-      allow create, update: if active() && request.resource.data.keys().hasOnly(['fromUid','toUid','participants','createdAt']) && request.resource.data.fromUid == request.auth.uid
+      allow get: if matchingUser() && matchPath(id);
+      allow list: if matchingUser() && request.auth.uid in resource.data.participants;
+      allow create, update: if matchingUser() && request.resource.data.keys().hasOnly(['fromUid','toUid','participants','createdAt']) && request.resource.data.fromUid == request.auth.uid
         && request.resource.data.toUid != request.auth.uid && id == request.auth.uid + '~' + request.resource.data.toUid
-        && exists(/databases/$(database)/documents/accounts/$(request.resource.data.toUid)) && request.resource.data.participants == [request.auth.uid,request.resource.data.toUid]
+        && account(request.resource.data.toUid).status in ['pending','active','blocked'] && request.resource.data.participants == [request.auth.uid,request.resource.data.toUid]
         && request.resource.data.createdAt == request.time && spent('interactions','block/' + request.resource.data.toUid);
-      allow delete: if active() && resource.data.fromUid == request.auth.uid && spent('interactions','block/' + resource.data.toUid);
+      allow delete: if matchingUser() && resource.data.fromUid == request.auth.uid && spent('interactions','block/' + resource.data.toUid);
     }
     match /reports/{id} {
-      allow get: if admin() || (active() && request.auth.uid == resource.data.fromUid);
+      allow get: if admin() || (usable() && (resource == null ? id.matches('^.+~' + request.auth.uid + '$') : request.auth.uid == resource.data.fromUid));
       allow list: if admin() && bounded(100);
-      allow create: if active() && request.resource.data.keys().hasOnly(['fromUid','targetUid','reason','status','createdAt']) && request.resource.data.fromUid == request.auth.uid
-        && request.resource.data.targetUid != request.auth.uid && exists(/databases/$(database)/documents/accounts/$(request.resource.data.targetUid))
-        && request.resource.data.reason is string && request.resource.data.reason.size() >= 10 && request.resource.data.reason.size() <= 1000
-        && request.resource.data.status == 'open' && request.resource.data.createdAt == request.time && spent('reports',id);
+      allow create: if validReport(id,request.resource.data);
+      allow update: if validReview(request.resource.data)
+        || (usable() && resource.data.fromUid == request.auth.uid && !('caseReference' in resource.data)
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['caseReference'])
+          && reservedCaseReference(id,request.resource.data.caseReference));
+    }
+    match /reportReferences/{id} {
+      allow get: if admin();
+      allow create: if usable() && validCaseReference(id)
+        && request.resource.data.keys().hasOnly(['reportId','fromUid'])
+        && request.resource.data.fromUid == request.auth.uid
+        && getAfter(/databases/$(database)/documents/reports/$(request.resource.data.reportId)).data.fromUid == request.auth.uid
+        && getAfter(/databases/$(database)/documents/reports/$(request.resource.data.reportId)).data.caseReference == id;
+    }
+    function exportRequest(id, d) {
+      return own(id) && invited(id) && d.keys().hasOnly(['status','createdAt','updatedAt'])
+        && !exists(/databases/$(database)/documents/deletionJobs/$(id)) && d.status == 'open' && created(d);
+    }
+    match /privacyRequests/{id} {
+      allow get: if (own(id) && invited(id)) || admin();
+      allow list: if admin() && bounded(100);
+      allow create: if exportRequest(id,request.resource.data);
+      allow update: if exportRequest(id,request.resource.data)
+        && ((resource.data.status == 'complete' && resource.data.get('deliveredAt',null) is timestamp)
+          || (resource.data.status == 'closed' && resource.data.get('closedAt',null) is timestamp));
+    }
+    function validDeletionJob(id, d) {
+      let fields = ['targetUid','requestedBy','status','attempts','createdAt','updatedAt'];
+      return d.keys().hasAll(fields) && d.keys().hasOnly(fields) && d.targetUid == id && d.requestedBy == request.auth.uid
+        && d.status == 'queued' && d.attempts == 0 && d.updatedAt == request.time;
+    }
+    function adminDeletionJob(id, d) {
+      return admin() && id != request.auth.uid && account(id).role != 'admin' && spent('adminWrite',id)
+        && (resource == null || resource.data.status == 'error') && validDeletionJob(id,d)
+        && d.createdAt == (resource == null ? request.time : resource.data.createdAt)
+        && afterAccount(id).status == 'deleting'
+        && getAfter(/databases/$(database)/documents/adminAudit/$(afterAccount(id).lastAdminActionId)).data.action == 'delete-request';
     }
     match /deletionJobs/{id} {
       allow get: if (own(id) && invited(id)) || admin();
-      allow create, update: if admin() && id != request.auth.uid && account(id).role != 'admin' && spent('adminWrite',id)
-        && (!exists(/databases/$(database)/documents/deletionJobs/$(id)) || resource.data.status == 'error')
-        && request.resource.data.keys().hasAll(['targetUid','requestedBy','status','attempts','createdAt','updatedAt']) && request.resource.data.keys().hasOnly(['targetUid','requestedBy','status','attempts','createdAt','updatedAt'])
-        && request.resource.data.targetUid == id && request.resource.data.requestedBy == request.auth.uid && request.resource.data.status == 'queued' && request.resource.data.attempts == 0
-        && request.resource.data.updatedAt == request.time && request.resource.data.createdAt == (exists(/databases/$(database)/documents/deletionJobs/$(id)) ? resource.data.createdAt : request.time)
-        && afterAccount(id).status == 'deleting' && getAfter(/databases/$(database)/documents/adminAudit/$(afterAccount(id).lastAdminActionId)).data.action == 'delete-request';
+      allow create: if adminDeletionJob(id,request.resource.data)
+        || (validDeletionJob(id,request.resource.data) && request.resource.data.createdAt == request.time
+          && selfDeleting(id,account(id),afterAccount(id)));
+      allow update: if adminDeletionJob(id,request.resource.data);
     }
     match /adminAudit/{id} {
       allow get: if admin();
       allow list: if admin() && bounded(100);
-      allow create: if admin() && request.resource.data.keys().hasOnly(['actorUid','targetUid','action','reason','createdAt']) && request.resource.data.actorUid == request.auth.uid
+      allow create: if admin() && request.resource.data.keys().hasOnly(['actorUid','targetUid','action','createdAt']) && request.resource.data.actorUid == request.auth.uid
         && request.resource.data.targetUid != request.auth.uid && request.resource.data.createdAt == request.time && account(request.resource.data.targetUid).role != 'admin'
-        && request.resource.data.action in ['block','unblock','delete-request'] && request.resource.data.reason == afterAccount(request.resource.data.targetUid).moderationReason
+        && request.resource.data.action in ['block','unblock','delete-request']
         && afterAccount(request.resource.data.targetUid).lastAdminActionId == id && spent('adminWrite',request.resource.data.targetUid);
     }
     match /{document=**} { allow read, write: if false; }

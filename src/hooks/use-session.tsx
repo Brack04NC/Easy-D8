@@ -1,5 +1,5 @@
-import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
-import { onIdTokenChanged, type User } from "firebase/auth";
+import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from "react";
+import { onIdTokenChanged, signOut, type User } from "firebase/auth";
 import { doc, onSnapshot } from "firebase/firestore";
 import { firebaseServices } from "@/lib/firebase/client";
 import { call, errorMessage } from "@/lib/firebase/api";
@@ -48,7 +48,7 @@ function watchAccount(db: Database, uid: string, publish: (patch: Partial<Sessio
   }
 
   const stopAccount = onSnapshot(doc(db, "accounts", uid), { includeMetadataChanges: true }, snapshot => {
-    if (!active || snapshot.metadata.fromCache) return;
+    if (!active || snapshot.metadata.fromCache || snapshot.metadata.hasPendingWrites) return;
     account = snapshot.exists() ? accountRecord(snapshot.data()) : null;
     if (account?.status === "blocked" || account?.status === "deleting") {
       stopProfile?.();
@@ -56,7 +56,8 @@ function watchAccount(db: Database, uid: string, publish: (patch: Partial<Sessio
       profile = null;
       profileReady = false;
     } else if (account && !stopProfile) {
-      stopProfile = onSnapshot(doc(db, "profiles", uid), next => {
+      stopProfile = onSnapshot(doc(db, "profiles", uid), { includeMetadataChanges: true }, next => {
+        if (next.metadata.fromCache || next.metadata.hasPendingWrites) return;
         profile = next.exists() ? { ...next.data(), uid } as PublicProfile : null;
         profileReady = true;
         update();
@@ -79,6 +80,7 @@ function watchAccount(db: Database, uid: string, publish: (patch: Partial<Sessio
 
 export function SessionProvider({ children }: { children: ReactNode }) {
   const [state, setState] = useState<SessionState>(initialState);
+  const [revision, setRevision] = useState(0);
   useEffect(() => {
     let stopSession: (() => void) | undefined;
     const { auth, db } = firebaseServices();
@@ -137,15 +139,24 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       stopAuth();
       stopSession?.();
     };
-  }, []);
+  }, [revision]);
 
-  async function refresh() {
-    const user = firebaseServices().auth.currentUser;
-    if (user) {
+  const refresh = useCallback(async () => {
+    const { auth } = firebaseServices();
+    const user = auth.currentUser;
+    if (!user) return;
+    try {
       await user.reload();
       await user.getIdToken(true);
+      setRevision(value => value + 1);
+    } catch (error) {
+      const code = (error as { code?: string }).code;
+      if (code !== "auth/user-disabled" && code !== "auth/user-not-found" && code !== "auth/user-token-expired") {
+        throw error;
+      }
+      if (auth.currentUser?.uid === user.uid) await signOut(auth);
     }
-  }
+  }, []);
 
   return <SessionContext.Provider value={{ ...state, refresh }}>{children}</SessionContext.Provider>;
 }

@@ -1,6 +1,7 @@
 /* Profile imagery is already resized and compressed for this fixed-card demo. */
 
-import { FormEvent, useEffect, useMemo, useRef, useState } from "react";
+import { FormEvent, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Modal } from "./components/Dialog";
 
 import { demoProfiles } from "@/data/demo-profiles";
 import { useAndroidBack } from "@/lib/native";
@@ -284,7 +285,7 @@ function writePreference(key: string, value: string) {
   try { localStorage.setItem(key, value); } catch { /* Session state still works. */ }
 }
 
-export default function DemoApp() {
+export default function DemoApp({ notice = "Demo · persone e interazioni fittizie" }: { notice?: string } = {}) {
   const [ready, setReady] = useState(false);
   const [ageConfirmed, setAgeConfirmed] = useState(false);
   const [onboarded, setOnboarded] = useState(false);
@@ -312,6 +313,10 @@ export default function DemoApp() {
   const [verifiedOnly, setVerifiedOnly] = useState(true);
   const [approximateLocation, setApproximateLocation] = useState(true);
   const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const onboardingTitle = useRef<HTMLHeadingElement>(null);
+  const messagesViewport = useRef<HTMLDivElement>(null);
+  const appShell = useRef<HTMLElement>(null);
+  const focusDiscovery = useRef(false);
 
   const { profiles: loadedProfiles, source, sourceMessage } = useDiscoveryProfiles(ready && ageConfirmed && onboarded);
   const [blockedProfiles, setBlockedProfiles] = useState<string[]>([]);
@@ -339,6 +344,21 @@ export default function DemoApp() {
   });
   const isSaved = savedProfiles.includes(profile.id);
   const messages = threads[profile.id] ?? initialMessages;
+
+  useLayoutEffect(() => {
+    onboardingTitle.current?.focus({ preventScroll: true });
+  }, [ageConfirmed, onboardingStep]);
+
+  useLayoutEffect(() => {
+    if (!onboarded || !focusDiscovery.current) return;
+    focusDiscovery.current = false;
+    appShell.current?.querySelector<HTMLButtonElement>(".bottom-nav [aria-current]")?.focus({ preventScroll: true });
+  }, [onboarded]);
+
+  useLayoutEffect(() => {
+    const viewport = messagesViewport.current;
+    if (viewport) viewport.scrollTop = viewport.scrollHeight;
+  }, [activeTab, profile.id, messages]);
 
   useEffect(() => {
     const hydrationTimer = window.setTimeout(() => {
@@ -425,6 +445,7 @@ export default function DemoApp() {
 
   const finishOnboarding = () => {
     writePreference("easy-d8-onboarded", "true");
+    focusDiscovery.current = true;
     setOnboarded(true);
     showToast("Profilo demo configurato");
   };
@@ -457,8 +478,10 @@ export default function DemoApp() {
     return "";
   }, [activeTab]);
 
-  return (
+  return <div className="demo-mode">
+    <header className="demo-mode-note">{notice}</header>
     <main className="site">
+      <h1 className="demo-mobile-title sr-only">Easy-D8 demo</h1>
       <div className="ambient ambient--one" />
       <div className="ambient ambient--two" />
 
@@ -479,6 +502,7 @@ export default function DemoApp() {
       </section>
 
       <section
+        ref={appShell}
         className="app-shell"
         aria-label="Prototipo Easy-D8"
         aria-hidden={!ready || !ageConfirmed || !onboarded}
@@ -594,7 +618,7 @@ export default function DemoApp() {
                     </span>
                   </div>
                   <p className="profile-card__bio">{profile.bio}</p>
-                  <div className="intentions" aria-label="Intenzioni">
+                  <div className="intentions" role="group" aria-label="Intenzioni">
                     {profile.intentions.map((intention) => (
                       <span key={intention}>{intention}</span>
                     ))}
@@ -706,7 +730,7 @@ export default function DemoApp() {
           )}
 
           {activeTab === "messages" && (
-            <section className="chat-view" aria-label={"Chat con " + profile.name}>
+            <section className="chat-view demo-chat-view" aria-label={"Chat con " + profile.name}>
               <p className="source-banner">Chat demo · i messaggi restano in questa sessione e non vengono inviati</p>
               {profiles.length === 0 ? <div className="empty-state"><h3>Nessuna conversazione disponibile</h3><p>Hai nascosto tutti i profili demo in questa sessione.</p></div> : <>
               <div className="chat-person">
@@ -733,7 +757,7 @@ export default function DemoApp() {
                 Un match non è consenso. Chiedi, ascolta, rispetta.
               </div>
 
-              <div className="chat-messages" aria-live="polite">
+              <div className="chat-messages" ref={messagesViewport} role="log" aria-label="Messaggi della chat" tabIndex={0}>
                 <span className="day-separator">OGGI</span>
                 {messages.map((message) => (
                   <div
@@ -901,11 +925,11 @@ export default function DemoApp() {
       </section>
 
       {ready && !ageConfirmed && (
-        <div className="modal-backdrop age-gate" role="dialog" aria-modal="true">
+        <Modal className="modal-backdrop age-gate" labelledBy="age-title">
           <section className="age-card">
             <Logo />
             <span className="age-badge">18+</span>
-            <h2>Uno spazio adulto, chiaro e rispettoso.</h2>
+            <h1 id="age-title" tabIndex={-1} data-dialog-focus>Uno spazio adulto, chiaro e rispettoso.</h1>
             <p>
               Easy-D8 è riservata esclusivamente a persone maggiorenni. Il
               consenso può essere ritirato in qualsiasi momento.
@@ -943,13 +967,19 @@ export default function DemoApp() {
             </button>
             <small>Continuando accetti le regole della demo Easy-D8.</small>
           </section>
-        </div>
+        </Modal>
       )}
 
       {ready && ageConfirmed && !onboarded && (
-        <div className="modal-backdrop onboarding" role="dialog" aria-modal="true">
+        <Modal
+          className="modal-backdrop onboarding"
+          labelledBy="onboarding-title"
+          onClose={() => {
+            if (onboardingStep > 0) setOnboardingStep(step => step - 1);
+          }}
+        >
           <section className="onboarding-card">
-            <div className="onboarding-progress" aria-label="Avanzamento">
+            <div className="onboarding-progress" aria-hidden="true">
               {[0, 1, 2].map((step) => (
                 <i key={step} className={step <= onboardingStep ? "is-active" : ""} />
               ))}
@@ -961,7 +991,7 @@ export default function DemoApp() {
                   <Icon name="spark" size={30} />
                 </span>
                 <span className="eyebrow">PASSO 1 DI 3</span>
-                <h2>Cosa vuoi trovare?</h2>
+                <h1 id="onboarding-title" tabIndex={-1} ref={onboardingTitle} data-dialog-focus>Cosa vuoi trovare?</h1>
                 <p>
                   Scegli liberamente. Potrai cambiare le intenzioni in qualsiasi
                   momento.
@@ -980,6 +1010,7 @@ export default function DemoApp() {
                         selectedIntentions.includes(item) ? "is-selected" : ""
                       }
                       onClick={() => toggleIntention(item)}
+                      aria-pressed={selectedIntentions.includes(item)}
                     >
                       <span>{item}</span>
                       <Icon
@@ -998,7 +1029,7 @@ export default function DemoApp() {
                   <Icon name="location" size={29} />
                 </span>
                 <span className="eyebrow">PASSO 2 DI 3</span>
-                <h2>Quanto vicino?</h2>
+                <h1 id="onboarding-title" tabIndex={-1} ref={onboardingTitle} data-dialog-focus>Quanto vicino?</h1>
                 <p>
                   Mostreremo sempre una distanza approssimativa, mai la posizione
                   esatta.
@@ -1033,7 +1064,7 @@ export default function DemoApp() {
                   <Icon name="shield" size={30} />
                 </span>
                 <span className="eyebrow">PASSO 3 DI 3</span>
-                <h2>Prima viene il consenso.</h2>
+                <h1 id="onboarding-title" tabIndex={-1} ref={onboardingTitle} data-dialog-focus>Prima viene il consenso.</h1>
                 <p>
                   Un like, un match o un appuntamento non equivalgono mai al
                   consenso.
@@ -1088,16 +1119,11 @@ export default function DemoApp() {
               </button>
             </div>
           </section>
-        </div>
+        </Modal>
       )}
 
       {filtersOpen && (
-        <div
-          className="modal-backdrop modal-backdrop--sheet"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="filters-title"
-        >
+        <Modal className="modal-backdrop modal-backdrop--sheet" labelledBy="filters-title" onClose={() => setFiltersOpen(false)}>
           <section className="sheet">
             <div className="sheet__handle" />
             <header>
@@ -1126,6 +1152,7 @@ export default function DemoApp() {
                 max="80"
                 value={distance}
                 onChange={(event) => setDistance(Number(event.target.value))}
+                aria-label="Distanza massima"
               />
             </div>
 
@@ -1143,6 +1170,7 @@ export default function DemoApp() {
                   min="18"
                   max="60"
                   value={ageMin}
+                  aria-label={`Età minima, da ${ageMin}`}
                   onChange={(event) =>
                     setAgeMin(Math.min(Number(event.target.value), ageMax - 1))
                   }
@@ -1155,6 +1183,7 @@ export default function DemoApp() {
                   min="19"
                   max="70"
                   value={ageMax}
+                  aria-label={`Età massima, fino a ${ageMax}`}
                   onChange={(event) =>
                     setAgeMax(Math.max(Number(event.target.value), ageMin + 1))
                   }
@@ -1207,16 +1236,11 @@ export default function DemoApp() {
               Mostra persone compatibili
             </button>
           </section>
-        </div>
+        </Modal>
       )}
 
       {safetyOpen && (
-        <div
-          className="modal-backdrop"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="safety-title"
-        >
+        <Modal className="modal-backdrop" labelledBy="safety-title" onClose={() => setSafetyOpen(false)}>
           <section className="dialog-card safety-dialog">
             <button
               type="button"
@@ -1273,16 +1297,11 @@ export default function DemoApp() {
               Segnala un comportamento
             </button>
           </section>
-        </div>
+        </Modal>
       )}
 
       {matchOpen && (
-        <div
-          className="modal-backdrop"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="match-title"
-        >
+        <Modal className="modal-backdrop" labelledBy="match-title" onClose={() => setMatchOpen(false)}>
           <section className="dialog-card match-dialog">
             <div className="match-glow" />
             <div className="matched-avatars">
@@ -1319,16 +1338,11 @@ export default function DemoApp() {
               Continua a scoprire
             </button>
           </section>
-        </div>
+        </Modal>
       )}
 
       {notificationsOpen && (
-        <div
-          className="modal-backdrop modal-backdrop--sheet"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="notifications-title"
-        >
+        <Modal className="modal-backdrop modal-backdrop--sheet" labelledBy="notifications-title" onClose={() => setNotificationsOpen(false)}>
           <section className="sheet sheet--small">
             <div className="sheet__handle" />
             <header>
@@ -1364,7 +1378,7 @@ export default function DemoApp() {
               </span>
             </div>
           </section>
-        </div>
+        </Modal>
       )}
 
       {toast && (
@@ -1374,5 +1388,5 @@ export default function DemoApp() {
         </div>
       )}
     </main>
-  );
+  </div>;
 }

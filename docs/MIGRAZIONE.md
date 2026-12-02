@@ -4,6 +4,8 @@ La versione precedente scriveva tramite un backend. La 0.5 usa SDK Web e nuove r
 
 Se non esistono account reali non devi eseguire una migrazione. Profili demo inseriti a mano non diventano automaticamente utenti: un profilo reale deve corrispondere a un'identità Authentication e a un documento accounts con lo stesso UID.
 
+Per riusare i dati in una beta già avviata, verifica durante l’anteprima il limite di 20 inviti attivi, inclusi quelli amministrativi. Revoca individualmente gli eventuali inviti eccedenti prima di migrare. Esegui lo script anche se gli account sono già in schema 2. La migrazione riconcilia la directory riservata, popola gli slot di scoperta e allinea la visibilità dei profili. L’accettazione delle regole correnti e il consenso al matching restano azioni personali, da completare nella versione corrente dell’app.
+
 Se esistono utenti reali:
 
 1. Conserva una copia della vecchia release e un backup dei dati e delle configurazioni, con gli strumenti di backup già a tua disposizione. Lo script non crea un backup; l'export gestito Firestore può richiedere fatturazione.

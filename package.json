@@ -11,7 +11,7 @@
     "dev:emulator": "vite --mode emulator",
     "typecheck": "tsc --noEmit",
     "build": "npm run typecheck && vite build && node scripts/build-pwa.mjs",
-    "build:beta": "npm run typecheck && vite build --mode beta && node scripts/build-pwa.mjs",
+    "build:beta": "node scripts/build-beta.mjs",
     "preview": "vite preview",
     "test": "node --experimental-strip-types --test tests/profiles.test.mjs tests/pwa.test.mjs tests/domain.test.mjs",
     "emulators": "firebase emulators:start --project demo-easy-d8 --only auth,firestore",
@@ -20,7 +20,7 @@
     "android:sync": "npm run build && cap sync android",
     "android:open": "cap open android",
     "ios:init": "npm run build && cap add ios",
-    "ios:sync": "node scripts/configure-ios-google.mjs && npm run build && cap sync ios",
+    "ios:sync": "npm run build && cap sync ios",
     "ios:open": "cap open ios",
     "build:demo": "npm run typecheck && vite build --mode demo && node scripts/build-pwa.mjs",
     "build:demo:pages": "npm run typecheck && vite build --mode demo-pages && node scripts/build-pwa.mjs",
@@ -31,29 +31,38 @@
     "seed:emulator": "npm --prefix admin-tools run seed:emulator"
   },
   "overrides": {
-    "@grpc/grpc-js": "1.14.6"
+    "@grpc/grpc-js": "1.14.6",
+    "websocket-driver": "0.8.3",
+    "tar": "8.0.5",
+    "glob@>=9 <15": "15.0.0",
+    "minimatch@>=7 <11.0.8": "11.0.10",
+    "gaxios@6": {
+      "uuid": "11.1.1"
+    },
+    "firebase-tools": {
+      "@google-cloud/pubsub": "6.4.1"
+    }
   },
   "dependencies": {
-    "@capacitor-firebase/authentication": "8.5.2",
     "@capacitor/android": "8.5.2",
     "@capacitor/app": "8.1.1",
     "@capacitor/core": "8.5.2",
     "@capacitor/ios": "8.5.2",
-    "firebase": "12.16.0",
+    "firebase": "13.4.0",
     "react": "19.2.6",
     "react-dom": "19.2.6"
   },
   "devDependencies": {
-    "@capacitor/cli": "8.5.2",
-    "@firebase/rules-unit-testing": "5.0.0",
+    "@capacitor/cli": "8.6.3",
+    "@firebase/rules-unit-testing": "6.0.0",
     "@tailwindcss/postcss": "4.2.1",
     "@types/node": "22.19.19",
     "@types/react": "19.2.14",
     "@types/react-dom": "19.2.3",
     "@vitejs/plugin-react": "6.0.2",
-    "firebase-tools": "15.33.0",
+    "firebase-tools": "15.37.0",
     "tailwindcss": "4.2.1",
     "typescript": "5.9.3",
-    "vite": "8.0.13"
+    "vite": "8.4.1"
   }
 }

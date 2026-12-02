@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { FieldValue, Timestamp, type DocumentData } from "firebase-admin/firestore";
 import { auth, db } from "./firebase.js";
 import { uid } from "./domain.js";
+import { deleteReport, privacyRequestResolved } from "./privacy.js";
 
 const now = () => FieldValue.serverTimestamp();
 const LEASE_MS = 120_000;
@@ -13,22 +14,31 @@ async function removeQuery(collection: string, field: string, target: string, ar
   for (;;) {
     const page = await db.collection(collection).where(field, array ? "array-contains" : "==", target).limit(100).get();
     if (page.empty) break;
-    for (const doc of page.docs) await db.recursiveDelete(doc.ref);
+    for (const doc of page.docs) {
+      if (collection === "reports") {
+        await db.runTransaction(async tx => deleteReport(tx, await tx.get(doc.ref)));
+      } else {
+        await db.recursiveDelete(doc.ref);
+      }
+    }
   }
 }
 
 /** Durable, idempotent job. A lease recovers interrupted jobs after a server restart. */
-export async function processDeletion(value: string, options: { ignoreBackoff?: boolean } = {}): Promise<boolean> {
+export async function processDeletion(value: string, options: { ignoreBackoff?: boolean } = {}): Promise<"complete" | "busy" | "waiting-export"> {
   const target = uid(value); const ref = db.doc(`deletionJobs/${target}`); const owner = randomUUID();
+  const exportRequest = db.doc(`privacyRequests/${target}`);
   const acquired = await db.runTransaction(async tx => {
-    const doc = await tx.get(ref); const data = doc.data();
-    if (!data || data.status === "complete") return false;
-    if (!["queued", "processing", "error"].includes(data.status)) return false;
-    if ((data.status === "processing" || !options.ignoreBackoff) && deletionReadyAt(data) > Date.now()) return false;
+    const [doc, request] = await tx.getAll(ref, exportRequest);
+    const data = doc.data();
+    if (data?.status === "complete") return "complete";
+    if (!data || !["queued", "processing", "error"].includes(data.status)) return "busy";
+    if ((data.status === "processing" || !options.ignoreBackoff) && deletionReadyAt(data) > Date.now()) return "busy";
+    if (request.exists && !privacyRequestResolved(request.data()!)) return "waiting-export";
     tx.update(ref, { status: "processing", owner, leaseExpiresAt: Timestamp.fromMillis(Date.now() + LEASE_MS), attempts: FieldValue.increment(1), updatedAt: now() });
-    return true;
+    return "acquired";
   });
-  if (!acquired) return (await ref.get()).get("status") === "complete";
+  if (acquired !== "acquired") return acquired;
 
   let renewing = false;
   const heartbeat = setInterval(() => {
@@ -42,7 +52,18 @@ export async function processDeletion(value: string, options: { ignoreBackoff?: 
   try {
     try { await auth.updateUser(target, { disabled: true }); await auth.revokeRefreshTokens(target); }
     catch (e) { if ((e as { code?: string }).code !== "auth/user-not-found") throw e; }
+    const directory = db.doc("betaDirectory/current");
+    await db.runTransaction(async tx => {
+      const current = await tx.get(directory);
+      const slots = await tx.get(db.collection("betaDiscoverySlots").where("uid", "==", target));
+      const uids: unknown = current.get("uids");
+      if (Array.isArray(uids) && uids.includes(target)) tx.update(directory, { uids: FieldValue.arrayRemove(target) });
+      for (const slot of slots.docs) tx.delete(slot.ref);
+      if (!slots.empty) tx.set(db.doc("betaDiscovery/current"), { updatedAt: now() });
+      tx.delete(db.doc(`betaInvites/${target}`));
+    });
     await removeQuery("matches", "members", target, true);
+    // Explicit, minimized holds are stored separately from raw reports.
     for (const [collection, field] of [["likes", "fromUid"], ["likes", "toUid"], ["blocks", "fromUid"], ["blocks", "toUid"], ["reports", "fromUid"], ["reports", "targetUid"]]) await removeQuery(collection, field, target);
     for (const group of ["saved", "passes"]) {
       for (;;) {
@@ -54,14 +75,14 @@ export async function processDeletion(value: string, options: { ignoreBackoff?: 
     await db.recursiveDelete(db.doc(`rateLimits/${target}`));
     await db.recursiveDelete(db.doc(`accounts/${target}`));
     await db.doc(`profiles/${target}`).delete();
-    await db.doc(`betaInvites/${target}`).delete();
+    await exportRequest.delete();
     try { await auth.deleteUser(target); } catch (e) { if ((e as { code?: string }).code !== "auth/user-not-found") throw e; }
     await db.runTransaction(async tx => {
       const job = await tx.get(ref);
-      if (job.get("owner") === owner) tx.update(ref, { status: "complete", completedAt: now(), updatedAt: now(), owner: FieldValue.delete(), leaseExpiresAt: FieldValue.delete(), nextAttemptAt: FieldValue.delete(), error: FieldValue.delete() });
+      if (job.get("owner") === owner) tx.set(ref, { status: "complete", createdAt: job.get("createdAt") ?? now(), completedAt: now() });
     });
-    return (await ref.get()).get("status") === "complete";
-  } catch {
+    return (await ref.get()).get("status") === "complete" ? "complete" : "busy";
+  } catch (error) {
     await db.runTransaction(async tx => {
       const job = await tx.get(ref);
       if (job.get("owner") === owner && job.get("status") !== "complete") {
@@ -69,6 +90,6 @@ export async function processDeletion(value: string, options: { ignoreBackoff?: 
         tx.update(ref, { status: "error", error: "Cancellazione incompleta; verrà ritentata.", nextAttemptAt: Timestamp.fromMillis(Date.now() + delay), owner: FieldValue.delete(), leaseExpiresAt: FieldValue.delete(), updatedAt: now() });
       }
     });
-    throw new Error("Deletion job requires retry");
+    throw new Error("Deletion job requires retry", { cause: error });
   } finally { clearInterval(heartbeat); }
 }

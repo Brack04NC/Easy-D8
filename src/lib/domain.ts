@@ -1,6 +1,10 @@
 /** Pure validation for form input. Firestore Rules independently enforce every permission. */
 export const INTENTIONS = ["Qualcosa di leggero", "Conoscersi dal vivo", "Solo se c’è intesa", "Vediamo come va"] as const;
 export const GENDERS = ["Donna", "Uomo", "Non binario", "Altro", "Preferisco non dirlo"] as const;
+export const AVATAR_IDS = ["violet", "rose", "blue", "green"] as const;
+export const COMMUNITY_VERSION = "2";
+export const MATCHING_CONSENT_VERSION = "1";
+export const REPORT_CATEGORIES = ["content", "harassment", "intimate", "minor", "scam", "other"] as const;
 export const DEFAULT_PREFERENCES = { ageMin: 18, ageMax: 99, gender: "Tutti", city: "", intentions: [] as string[], visible: true };
 export class InputError extends Error {}
 export function object(value: unknown): Record<string, unknown> {
@@ -42,25 +46,25 @@ export function intentions(value: unknown, required = false) {
   if (required && !result.length) throw new InputError("Scegli almeno un’intenzione.");
   return result;
 }
-export function imageUrl(value: unknown) {
-  const raw = text(value, "URL foto", 0, 1500);
-  if (!raw) return "";
-  let url: URL;
-  try { url = new URL(raw); } catch { throw new InputError("Usa un URL HTTPS per la foto."); }
-  if (url.protocol !== "https:" || url.username || url.password) throw new InputError("Usa un URL HTTPS per la foto.");
-  return url.toString();
+export function matchingConsentIsCurrent(account: { communityVersion?: unknown; matchingConsent?: { version?: unknown; acceptedAt?: unknown; withdrawnAt?: unknown } }) {
+  const consent = account.matchingConsent;
+  return account.communityVersion === COMMUNITY_VERSION && consent?.version === MATCHING_CONSENT_VERSION &&
+    !!consent.acceptedAt && consent.withdrawnAt === null;
 }
 export function profileInput(value: unknown, now = new Date()) {
   const v = object(value);
-  keys(v, ["name", "birthDate", "bio", "city", "gender", "intentions", "imageUrl", "visible", "acceptCommunity"]);
-  if (v.acceptCommunity !== true) throw new InputError("Accetta le regole di consenso e della community.");
+  keys(v, ["name", "birthDate", "bio", "city", "gender", "intentions", "avatarId", "visible", "acceptCommunity", "acceptMatching"]);
+  if (v.acceptCommunity !== true) throw new InputError("Accetta le condizioni della beta.");
+  if (v.acceptMatching !== true) throw new InputError("Esprimi il consenso per partecipare agli incontri.");
   const date = birthDate(v.birthDate, now);
   if (!GENDERS.includes(v.gender as typeof GENDERS[number])) throw new InputError("Genere non valido.");
+  const avatarId = AVATAR_IDS.find(id => id === v.avatarId);
+  if (!avatarId) throw new InputError("Scegli un avatar di Easy-D8.");
   return {
     name: text(v.name, "Nome", 2, 40), ...date,
     bio: text(v.bio, "Bio", 0, 600), city: text(v.city, "Città", 2, 80),
-    gender: v.gender as string, intentions: intentions(v.intentions, true),
-    imageUrl: imageUrl(v.imageUrl), visible: bool(v.visible),
+    gender: v.gender as string, intentions: intentions(v.intentions),
+    avatarId, visible: v.visible === undefined ? undefined : bool(v.visible),
   };
 }
 export function preferencesInput(value: unknown) {

@@ -5,7 +5,7 @@
   --font-geist-mono: ui-monospace, monospace;
   --ink: #f8f5fa;
   --muted: #b7a9c0;
-  --dim: #81758a;
+  --dim: #a293aa;
   --night: #0b0710;
   --surface: #17121d;
   --surface-2: #211529;
@@ -17,6 +17,7 @@
   --green: #48e5a3;
   --danger: #ff7079;
   --gradient: linear-gradient(105deg, var(--violet), var(--pink) 54%, var(--coral));
+  --action-gradient: linear-gradient(105deg, #7034cb, #a127a9 54%, #b23956);
   --shadow: 0 32px 90px rgba(0, 0, 0, 0.46);
 }
 
@@ -62,7 +63,10 @@ input {
 }
 
 button:focus-visible,
-input:focus-visible {
+input:focus-visible,
+textarea:focus-visible,
+select:focus-visible,
+a:focus-visible {
   outline: 2px solid #e668ef;
   outline-offset: 3px;
 }
@@ -638,7 +642,7 @@ button.pill {
   cursor: pointer;
   border: 0;
   border-radius: 15px;
-  background: var(--gradient);
+  background: var(--action-gradient);
   box-shadow: 0 12px 28px rgba(202, 55, 211, 0.22);
   color: white;
   font-size: 13px;
@@ -675,10 +679,14 @@ button.pill {
   gap: 4px;
   border: 0;
   background: transparent;
-  color: #786b80;
+  color: #a897b2;
   font-size: 9px;
   font-weight: 600;
   transition: color 160ms ease;
+}
+
+.bottom-nav button:focus-visible {
+  outline-offset: -3px;
 }
 
 .bottom-nav button > span {
@@ -845,6 +853,34 @@ button.pill {
   grid-template-rows: auto auto minmax(290px, 1fr) auto;
 }
 
+.demo-chat-view {
+  height: 100%;
+  grid-template-rows: auto auto auto minmax(96px, 1fr) auto;
+}
+
+.demo-chat-view > .source-banner {
+  padding-inline: 16px;
+}
+
+.demo-chat-view > .chat-messages {
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.demo-chat-view > .chat-messages:focus-visible {
+  outline: 2px solid #e668ef;
+  outline-offset: -2px;
+}
+
+.demo-chat-view > .message-form {
+  position: static;
+}
+
+.demo-chat-view > .empty-state {
+  grid-row: 2 / -1;
+}
+
 .chat-person {
   display: grid;
   grid-template-columns: 45px minmax(0, 1fr) auto;
@@ -905,7 +941,7 @@ button.pill {
 
 .day-separator {
   align-self: center;
-  color: #706478;
+  color: var(--muted);
   font-size: 8px;
   font-weight: 700;
   letter-spacing: 0.13em;
@@ -957,16 +993,15 @@ button.pill {
   min-width: 0;
   height: 42px;
   padding: 0 14px;
-  border: 1px solid var(--line);
+  border: 1px solid #90649b;
   border-radius: 14px;
-  outline: 0;
   background: var(--surface);
   color: var(--ink);
   font-size: 11px;
 }
 
 .message-form input::placeholder {
-  color: #6f6475;
+  color: var(--muted);
 }
 
 .message-form button {
@@ -975,7 +1010,7 @@ button.pill {
   place-items: center;
   border: 0;
   border-radius: 14px;
-  background: var(--gradient);
+  background: var(--action-gradient);
 }
 
 .my-profile-card {
@@ -1166,7 +1201,7 @@ button.pill {
 
 .prototype-note {
   margin: 18px 20px 0;
-  color: #665b6d;
+  color: var(--muted);
   font-size: 8px;
   line-height: 1.45;
   text-align: center;
@@ -1177,12 +1212,28 @@ button.pill {
   z-index: 100;
   display: grid;
   inset: 0;
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  max-height: none;
+  margin: 0;
   overflow-y: auto;
+  overscroll-behavior: contain;
   place-items: center;
   padding: 18px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  animation: fade-in 180ms ease both;
+}
+
+.modal-backdrop:not([open]) {
+  display: none;
+}
+
+.modal-backdrop::backdrop {
   background: rgba(5, 3, 7, 0.74);
   backdrop-filter: blur(16px);
-  animation: fade-in 180ms ease both;
 }
 
 .age-gate {
@@ -1224,8 +1275,8 @@ button.pill {
   font-weight: 780;
 }
 
-.age-card h2,
-.onboarding-card h2,
+.age-card h1,
+.onboarding-card h1,
 .dialog-card h2,
 .sheet h2 {
   margin: 0;
@@ -1274,7 +1325,7 @@ button.pill {
 .age-card > small {
   display: block;
   margin-top: 4px;
-  color: #675b6d;
+  color: var(--muted);
   font-size: 7px;
 }
 
@@ -1644,6 +1695,27 @@ input[type="range"] {
   from { opacity: 0; transform: translate(-50%, 10px); }
 }
 
+.demo-mode {
+  display: grid;
+  height: 100dvh;
+  grid-template-rows: auto minmax(0, 1fr);
+}
+
+.demo-mode > .site {
+  min-height: 0;
+  grid-template-rows: minmax(0, 1fr);
+}
+
+.demo-mode .app-shell {
+  height: 100%;
+  min-height: 0;
+  max-height: 880px;
+}
+
+.demo-mobile-title {
+  display: none;
+}
+
 @media (max-width: 900px) {
   .site {
     display: block;
@@ -1654,6 +1726,10 @@ input[type="range"] {
 
   .desktop-note {
     display: none;
+  }
+
+  .demo-mobile-title {
+    display: block;
   }
 
   .ambient {
@@ -1706,10 +1782,6 @@ input[type="range"] {
     font-size: 28px;
   }
 
-  .intentions span:nth-child(3) {
-    display: none;
-  }
-
   .age-card,
   .onboarding-card,
   .dialog-card {
@@ -1758,4 +1830,5 @@ input[type="range"] {
   .app-header { padding-top: calc(15px + env(safe-area-inset-top)); }
   .bottom-nav { padding-bottom: env(safe-area-inset-bottom); }
   .toast { bottom: calc(20px + env(safe-area-inset-bottom)); border-radius: 18px; font-size: 13px; }
+  .demo-mode .toast { bottom: calc(86px + env(safe-area-inset-bottom)); }
 }
