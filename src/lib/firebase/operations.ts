@@ -5,7 +5,7 @@ import {
   bool, directionId, keys, matchingConsentIsCurrent, object, pairId, preferencesInput, profileInput, text, uid,
 } from "../domain.ts";
 import { AppError } from "./errors.ts";
-import { accountRecord, serialize } from "./records.ts";
+import { serialize } from "./records.ts";
 
 // This is orchestration only. Firestore Rules repeat authorization and validation
 // for every write, including requests made outside this application.
@@ -90,6 +90,28 @@ export function createOperations({ auth, db }: { auth: Auth; db: Firestore }) {
     const id = text(value, "Segnalazione", 1, 467);
     if (!/^[A-Za-z0-9_~-]+$/.test(id)) fail("Identificativo segnalazione non valido.", "invalid-argument");
     return id;
+  }
+  function existingMatch(match: DocumentData | undefined, me: string, peer: string) {
+    const members = [me, peer].sort();
+    if (match?.schemaVersion !== 3 || !Array.isArray(match.members) ||
+        match.members.length !== 2 || !members.every((member, index) => member === match.members[index])) return;
+    if (match.status === "closed") return { matched: false, matchId: null, closed: true };
+    if (match.status === "active") return { matched: true, matchId: pairId(me, peer) };
+  }
+  async function completePair(me: string, peer: string) {
+    const matchId = pairId(me, peer);
+    const ref = doc(db, "matches", matchId);
+    if (!(await getDoc(doc(db, "likes", directionId(peer, me)))).exists()) return { matched: false, matchId: null };
+    try {
+      await setDoc(ref, { members: [me, peer].sort(), schemaVersion: 3, status: "active", lastMessageId: "", createdAt: now(), updatedAt: now() });
+    } catch (error) {
+      if ((error as { code?: string }).code !== "permission-denied") throw error;
+      // Another browser may have created or closed the same match.
+      const concurrent = existingMatch((await getDoc(ref)).data(), me, peer);
+      if (concurrent) return concurrent;
+      throw error;
+    }
+    return { matched: true, matchId };
   }
   const operations = {
     async initializeAccount() {
@@ -202,18 +224,10 @@ export function createOperations({ auth, db }: { auth: Auth; db: Firestore }) {
       while (!docs.empty) { const batch = writeBatch(db); docs.forEach(d => batch.delete(d.ref)); await batch.commit(); return operations.resetPasses(); } return { ok: true };
     },
     async likeProfile(value: unknown) {
-      const { id } = target(value); const me = identity().uid; const matchId = pairId(me, id);
-      const ref = doc(db, "matches", matchId);
+      const { id } = target(value);
+      const me = identity().uid;
       const ownInterest = doc(db, "likes", directionId(me, id));
-      const members = [me, id].sort();
-      function existingResult(match: DocumentData | undefined) {
-        if (match?.schemaVersion !== 3 || !Array.isArray(match.members) ||
-            match.members.length !== 2 || !members.every((member, index) => match.members[index] === member)) return;
-        if (match.status === "closed") return { matched: false, matchId: null, closed: true };
-        if (match.status === "active") return { matched: true, matchId };
-      }
-
-      const previous = existingResult((await getDoc(ref)).data());
+      const previous = existingMatch((await getDoc(doc(db, "matches", pairId(me, id)))).data(), me, id);
       if (previous) return previous;
       // Record the user's interest before asking whether the other member reciprocated.
       if (!(await getDoc(ownInterest)).exists()) {
@@ -229,19 +243,15 @@ export function createOperations({ auth, db }: { auth: Auth; db: Firestore }) {
           if (!(await getDoc(ownInterest)).exists()) throw error;
         }
       }
-      const reverse = await getDoc(doc(db, "likes", directionId(id, me)));
-      if (!reverse.exists()) return { matched: false, matchId: null };
-
-      try {
-        await setDoc(ref, { members, schemaVersion: 3, status: "active", lastMessageId: "", createdAt: now(), updatedAt: now() });
-      } catch (error) {
-        if ((error as { code?: string }).code !== "permission-denied") throw error;
-        // A reciprocal peer may have created or closed the same canonical match in the meantime.
-        const concurrent = existingResult((await getDoc(ref)).data());
-        if (concurrent) return concurrent;
-        throw error;
-      }
-      return { matched: true, matchId };
+      return completePair(me, id);
+    },
+    async completeMatch(value: unknown) {
+      const { id } = target(value);
+      const me = identity().uid;
+      const existing = existingMatch((await getDoc(doc(db, "matches", pairId(me, id)))).data(), me, id);
+      if (existing) return existing;
+      if (!(await getDoc(doc(db, "likes", directionId(me, id)))).exists()) return { matched: false, matchId: null };
+      return completePair(me, id);
     },
     async closeMatch(value: unknown) {
       const v = object(value); keys(v, ["matchId"]);
@@ -279,6 +289,7 @@ export function createOperations({ auth, db }: { auth: Auth; db: Firestore }) {
         spend();
         tx.set(ref, { fromUid, targetUid: id, ...details, status: "open", createdAt: now(), caseReference });
         tx.set(doc(db, "reportReferences", caseReference), { reportId: ref.id, fromUid });
+        tx.set(doc(db, "reportReceipts", ref.id), { fromUid, caseReference, status: "open" });
       });
       return { caseReference, status: "open", alreadyReported: false };
     },
@@ -289,22 +300,18 @@ export function createOperations({ auth, db }: { auth: Auth; db: Firestore }) {
       const details = reportDetails(v);
       const fromUid = identity().uid;
       const ref = doc(db, "reports", `${matchId}~${messageId}~${fromUid}`);
+      const receipt = doc(db, "reportReceipts", ref.id);
       const caseReference = crypto.randomUUID();
       return runTransaction(db, async tx => {
-        const existing = await tx.get(ref);
+        const existing = await tx.get(receipt);
         if (existing.exists()) {
-          if (existing.get("targetUid") !== id) fail("Segnalazione non disponibile.");
-          const previousReference = existing.get("caseReference");
-          if (!previousReference) {
-            tx.update(ref, { caseReference });
-            tx.set(doc(db, "reportReferences", caseReference), { reportId: ref.id, fromUid });
-          }
-          return { caseReference: previousReference || caseReference, status: existing.get("status"), alreadyReported: true };
+          return { caseReference: existing.get("caseReference"), status: existing.get("status"), alreadyReported: true };
         }
         const spend = await budget(tx, "reports", ref.id);
         spend();
         tx.set(ref, { fromUid, targetUid: id, ...details, matchId, messageId, status: "open", createdAt: now(), caseReference });
         tx.set(doc(db, "reportReferences", caseReference), { reportId: ref.id, fromUid });
+        tx.set(receipt, { fromUid, caseReference, status: "open" });
         return { caseReference, status: "open", alreadyReported: false };
       });
     },
@@ -344,16 +351,10 @@ export function createOperations({ auth, db }: { auth: Auth; db: Firestore }) {
           if (removeText) tx.update(item.ref, { text: "", hiddenAt: now() });
         }
         tx.update(ref, { status, resolution, hideMessage: removeText, reviewedBy: reviewer.uid, reviewedAt: now() });
+        tx.set(doc(db, "reportReceipts", ref.id), { fromUid: report.get("fromUid"), caseReference: report.get("caseReference"), status });
         return removeText;
       });
       return { ok: true, hideMessage: appliedHide };
-    },
-    async adminListUsers(value: unknown) {
-      await administrator(); const v = object(value); keys(v, ["cursor", "email"]);
-      const clauses = v.email ? [where("emailLower", "==", text(v.email, "Email", 3, 254).toLowerCase())] : [orderBy(documentId()), ...(v.cursor ? [startAfter(uid(v.cursor))] : [])];
-      const snap = await getDocsFromServer(query(collection(db, "accounts"), ...clauses, limit(25)));
-      const users = await Promise.all(snap.docs.map(async a => { const p = await getDoc(profile(a.id)); return { uid: a.id, account: accountRecord(a.data()), profile: p.exists() ? p.data() : null }; }));
-      return { users, nextCursor: !v.email && snap.size === 25 ? snap.docs.at(-1)!.id : null };
     },
     async adminListReports(value: unknown) {
       await administrator();
@@ -389,9 +390,8 @@ export function createOperations({ auth, db }: { auth: Auth; db: Firestore }) {
     },
     async adminGetUser(value: unknown) {
       await administrator(); const v = object(value); keys(v, ["targetUid"]); const id = uid(v.targetUid);
-      const [a, p, reports, job] = await Promise.all([getDoc(account(id)), getDoc(profile(id)), getDocsFromServer(query(collection(db, "reports"), where("targetUid", "==", id), orderBy("createdAt", "desc"), limit(50))), getDoc(doc(db, "deletionJobs", id))]);
-      if (!a.exists() && !job.exists()) fail("Utente non trovato.", "not-found");
-      return { uid: id, account: a.exists() ? accountRecord(a.data()) : null, profile: p.exists() ? p.data() : null, authentication: null, reports: reports.docs.map(d => ({ id: d.id, ...serialize(d.data()) })), deletion: job.exists() ? job.data() : null };
+      const [p, reports, job] = await Promise.all([getDoc(profile(id)), getDocsFromServer(query(collection(db, "reports"), where("targetUid", "==", id), orderBy("createdAt", "desc"), limit(50))), getDoc(doc(db, "deletionJobs", id))]);
+      return { uid: id, profile: p.exists() ? p.data() : null, reports: reports.docs.map(d => ({ id: d.id, ...serialize(d.data()) })), deletion: job.exists() ? job.data() : null };
     },
     async adminSetStatus(value: unknown) { const { id, v } = target(value, ["blocked", "reason"]); return moderate(id, bool(v.blocked) ? "block" : "unblock", text(v.reason, "Motivo", 5, 500)); },
     async adminRequestDeletion(value: unknown) { const { id, v } = target(value, ["reason", "confirmation"]); if (v.confirmation !== id) fail("Conferma con l’UID esatto.", "invalid-argument"); return moderate(id, "delete-request", text(v.reason, "Motivo", 5, 500)); },
@@ -399,15 +399,15 @@ export function createOperations({ auth, db }: { auth: Auth; db: Firestore }) {
   async function moderate(id: string, action: string, reason: string) {
     const u = await administrator(); const auditRef = doc(collection(db, "adminAudit"));
     await runTransaction(db, async tx => {
-      const a = await tx.get(account(id)); const p = await tx.get(profile(id)); const job = await tx.get(doc(db, "deletionJobs", id)); const spend = await budget(tx, "adminWrite", id);
-      if (!a.exists() || a.get("role") === "admin" || (a.get("status") === "deleting" && action !== "delete-request")) fail("Operazione non disponibile.");
+      const p = await tx.get(profile(id)); const job = await tx.get(doc(db, "deletionJobs", id)); const spend = await budget(tx, "adminWrite", id);
       if (action === "delete-request" && job.exists() && job.get("status") !== "error") return;
-      const status = action === "delete-request" ? "deleting" : action === "block" ? "blocked" :
-        a.get("emailVerified") && a.get("profileComplete") && matchingConsentIsCurrent(a.data()!) ? "active" : "pending";
-      spend(); tx.update(a.ref, { status, moderationReason: reason, moderatedAt: now(), lastAdminActionId: auditRef.id, updatedAt: now() });
-      if (p.exists()) tx.update(p.ref, { status, visible: status === "active" && a.get("preferences").visible, updatedAt: now() });
+      const status = action === "delete-request" ? "deleting" : action === "block" ? "blocked" : "pending";
+      spend(); tx.update(account(id), { status, moderationReason: reason, moderatedAt: now(), lastAdminActionId: auditRef.id, updatedAt: now() });
+      if (p.exists()) {
+        tx.update(p.ref, { status, visible: false, updatedAt: now() });
+        if (p.get("status") !== status || p.get("visible") === true) tx.set(discovery, { updatedAt: now() });
+      }
       tx.set(auditRef, { actorUid: u.uid, targetUid: id, action, createdAt: now() });
-      notifyDiscovery(tx, a.data()!, matchingIsActive({ ...a.data(), status }), a.get("preferences.visible"));
       if (action === "delete-request") tx.set(doc(db, "deletionJobs", id), { targetUid: id, requestedBy: u.uid, status: "queued", attempts: 0, createdAt: job.get("createdAt") || now(), updatedAt: now() });
     }); return { ok: true, ...(action === "delete-request" ? { status: "queued" } : {}) };
   }

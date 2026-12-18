@@ -6,6 +6,7 @@ import { deleteReport, privacyRequestResolved } from "./privacy.js";
 
 const now = () => FieldValue.serverTimestamp();
 const LEASE_MS = 120_000;
+type DeletionResult = "complete" | "busy" | "waiting-export" | "admin-account" | "account-not-deleting";
 export function deletionReadyAt(data: DocumentData): number {
   if (data.status === "processing") return data.leaseExpiresAt instanceof Timestamp ? data.leaseExpiresAt.toMillis() : 0;
   return data.nextAttemptAt instanceof Timestamp ? data.nextAttemptAt.toMillis() : 0;
@@ -25,14 +26,18 @@ async function removeQuery(collection: string, field: string, target: string, ar
 }
 
 /** Durable, idempotent job. A lease recovers interrupted jobs after a server restart. */
-export async function processDeletion(value: string, options: { ignoreBackoff?: boolean } = {}): Promise<"complete" | "busy" | "waiting-export"> {
+export async function processDeletion(value: string, options: { ignoreBackoff?: boolean } = {}): Promise<DeletionResult> {
   const target = uid(value); const ref = db.doc(`deletionJobs/${target}`); const owner = randomUUID();
   const exportRequest = db.doc(`privacyRequests/${target}`);
+  const account = db.doc(`accounts/${target}`);
   const acquired = await db.runTransaction(async tx => {
-    const [doc, request] = await tx.getAll(ref, exportRequest);
+    const [doc, request, targetAccount] = await tx.getAll(ref, exportRequest, account);
     const data = doc.data();
     if (data?.status === "complete") return "complete";
     if (!data || !["queued", "processing", "error"].includes(data.status)) return "busy";
+    if (targetAccount.get("role") === "admin") return "admin-account";
+    // A resumed deletion may have already removed the account document.
+    if (targetAccount.exists && targetAccount.get("status") !== "deleting") return "account-not-deleting";
     if ((data.status === "processing" || !options.ignoreBackoff) && deletionReadyAt(data) > Date.now()) return "busy";
     if (request.exists && !privacyRequestResolved(request.data()!)) return "waiting-export";
     tx.update(ref, { status: "processing", owner, leaseExpiresAt: Timestamp.fromMillis(Date.now() + LEASE_MS), attempts: FieldValue.increment(1), updatedAt: now() });
@@ -73,7 +78,7 @@ export async function processDeletion(value: string, options: { ignoreBackoff?: 
       }
     }
     await db.recursiveDelete(db.doc(`rateLimits/${target}`));
-    await db.recursiveDelete(db.doc(`accounts/${target}`));
+    await db.recursiveDelete(account);
     await db.doc(`profiles/${target}`).delete();
     await exportRequest.delete();
     try { await auth.deleteUser(target); } catch (e) { if ((e as { code?: string }).code !== "auth/user-not-found") throw e; }

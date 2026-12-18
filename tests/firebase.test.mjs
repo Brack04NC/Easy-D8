@@ -186,6 +186,33 @@ test('Firebase direct: real SDK, Auth tokens, Rules and offline administration',
     }
    }
   });
+  await t.test('recorded interests can finish an interrupted match without writing another interest', async () => {
+    const first = await client('resume-first');
+    const second = await client('resume-second');
+    try {
+      await first.call('saveProfile', profile('First'));
+      await second.call('saveProfile', profile('Second'));
+      assert.equal((await second.call('completeMatch', { targetUid: first.uid })).matched, false);
+      assert.equal((await server.doc(`likes/${second.uid}~${first.uid}`).get()).exists, false);
+      assert.equal((await first.call('likeProfile', { targetUid: second.uid })).matched, false);
+
+      // Fixture for the state after the second interest was committed and the browser stopped.
+      await server.doc(`likes/${second.uid}~${first.uid}`).set({
+        fromUid: second.uid, toUid: first.uid, createdAt: FieldValue.serverTimestamp(),
+      });
+      const id = [first.uid, second.uid].sort().join('~');
+      const ref = server.doc(`matches/${id}`);
+      assert.equal((await ref.get()).exists, false);
+      const results = await Promise.all([
+        first.call('completeMatch', { targetUid: second.uid }),
+        second.call('completeMatch', { targetUid: first.uid }),
+      ]);
+      assert.deepEqual(results.map(result => result.matchId), [id, id]);
+      assert.deepEqual((await ref.get()).get('members'), [first.uid, second.uid].sort());
+    } finally {
+      await Promise.all([first, second].map(actor => server.doc(`betaInvites/${actor.uid}`).delete()));
+    }
+  });
   await t.test('messages are persistent, participant-only and idempotent',async()=>{
    const msg={matchId,messageId:'message-id-alice-0001',text:'Ciao, conosciamoci con rispetto.'};await alice.call('sendMessage',msg);await alice.call('sendMessage',msg);
    assert.equal((await server.collection(`matches/${matchId}/messages`).get()).size,1);assert.equal((await getDoc(doc(bob.db,'matches',matchId,'messages',msg.messageId))).get('text'),msg.text);
@@ -246,11 +273,14 @@ test('Firebase direct: real SDK, Auth tokens, Rules and offline administration',
    const reporterAuth=getAuth(apps.find(app=>app.name==='reporter'));const reporterDb=getFirestore(apps.find(app=>app.name==='reporter'));await createOperations({auth:reporterAuth,db:reporterDb})('reportProfile',{targetUid:alice.uid,category:'other',reason:'Nuova finestra di prova.'});assert.equal((await server.doc('rateLimits/test-reporter/actions/reports').get()).get('count'),1);
   });
   await t.test('admin requires trusted Auth claim plus current Firestore role',async()=>{
-   for(const[name,data]of[['adminListUsers',{}],['adminGetUser',{targetUid:bob.uid}],['adminSetStatus',{targetUid:bob.uid,blocked:true,reason:'Forged role'}]])await assert.rejects(alice.call(name,data),denied);
+   for(const[name,data]of[['adminListReports',{}],['adminGetUser',{targetUid:bob.uid}],['adminSetStatus',{targetUid:bob.uid,blocked:true,reason:'Forged role'}]])await assert.rejects(alice.call(name,data),denied);
    await authServer.setCustomUserClaims(mallory.uid,{admin:true});await mallory.auth.currentUser.getIdToken(true);await assert.rejects(getDocs(query(collection(mallory.db,'accounts'),limit(25))),denied);
    await run(process.execPath,['admin-tools/scripts/set-admin.mjs','--project','demo-easy-d8','--email',moderator.email,'--emulator'],{cwd:process.cwd(),env:process.env});await moderator.auth.currentUser.getIdToken(true);
-   const list=await moderator.call('adminListUsers');assert.ok(list.users.some(u=>u.uid===bob.uid));
-   const detail=await moderator.call('adminGetUser',{targetUid:alice.uid});assert.equal(detail.account.birthDate,'1996-04-20');assert.equal(detail.reports.length,7);assert.equal(detail.authentication,null);
+   await assert.rejects(getDoc(doc(moderator.db,'accounts',bob.uid)),deniedByRules);
+   await assert.rejects(getDocs(query(collection(moderator.db,'accounts'),limit(25))),deniedByRules);
+   const detail=await moderator.call('adminGetUser',{targetUid:alice.uid});
+   assert.deepEqual(Object.keys(detail).sort(),['deletion','profile','reports','uid']);
+   assert.equal(detail.reports.length,7);
    await assert.rejects(getDoc(doc(moderator.db,'matches',matchId,'messages','unblocked-message-001')),deniedByRules);
   });
   await t.test('moderation can inspect and hide only the exact reported message', async () => {
@@ -261,6 +291,10 @@ test('Firebase direct: real SDK, Auth tokens, Rules and offline administration',
    assert.equal(original.caseReference.includes(bob.uid), false);
    const duplicate = await bob.call('reportMessage',{matchId,messageId,targetUid:alice.uid,category:'other',reason:'Secondo invio.'});
    assert.deepEqual(duplicate,{caseReference:original.caseReference,status:'open',alreadyReported:true});
+   await assert.rejects(getDoc(doc(bob.db,'reports',reportId)),deniedByRules);
+   await assert.rejects(getDoc(doc(alice.db,'reportReceipts',reportId)),deniedByRules);
+   const receipt = doc(bob.db,'reportReceipts',reportId);
+   assert.deepEqual((await getDoc(receipt)).data(),{fromUid:bob.uid,caseReference:original.caseReference,status:'open'});
    const lookup = (await moderator.call('adminFindReport',{caseReference:original.caseReference})).report;
    assert.equal(lookup.id,reportId);
    const activeQueue = await moderator.call('adminListReports',{category:'content'});
@@ -276,24 +310,37 @@ test('Firebase direct: real SDK, Auth tokens, Rules and offline administration',
    assert.equal('hiddenReportId' in hidden, false);
    assert.equal((await moderator.call('adminReadReportMessage',{reportId})).message, null);
    assert.equal((await moderator.call('adminFindReport',{caseReference:original.caseReference})).report.status,'resolved');
+   assert.equal((await moderator.call('adminFindReport',{caseReference:original.caseReference})).report.reviewedBy,moderator.uid);
+   assert.deepEqual((await getDoc(receipt)).data(),{fromUid:bob.uid,caseReference:original.caseReference,status:'resolved'});
    assert.equal((await bob.call('reportMessage',{matchId,messageId,targetUid:alice.uid,category:'other',reason:''})).status,'resolved');
    assert.deepEqual((await moderator.call('adminListReports',{category:'content'})).reports,[]);
   });
-  await t.test('admin lists all app accounts with pagination and exact email search',async()=>{
-   const batch=server.batch();for(let i=0;i<31;i++){const id=`paging-${String(i).padStart(3,'0')}`;batch.set(server.doc(`accounts/${id}`),{schemaVersion:2,email:`${id}@example.test`,emailLower:`${id}@example.test`,emailVerified:false,role:'user',status:'pending',profileComplete:false,preferences:{ageMin:18,ageMax:99,gender:'Tutti',city:'',intentions:[],visible:true},createdAt:FieldValue.serverTimestamp(),updatedAt:FieldValue.serverTimestamp()});}await batch.commit();
-   let cursor,all=[];do{const page=await moderator.call('adminListUsers',cursor?{cursor}:{});all.push(...page.users.map(u=>u.uid));cursor=page.nextCursor;}while(cursor);assert.equal(new Set(all).size,all.length);assert.equal(all.length,(await server.collection('accounts').get()).size);
-   assert.equal((await moderator.call('adminListUsers',{email:bob.email})).users[0].uid,bob.uid);
+  await t.test('moderator can block and unblock a known UID with no completed profile',async()=>{
+   const subject = await client('pending-moderation');
+   const detail = await moderator.call('adminGetUser',{targetUid:subject.uid});
+   assert.deepEqual(detail,{uid:subject.uid,profile:null,reports:[],deletion:null});
+   await moderator.call('adminSetStatus',{targetUid:subject.uid,blocked:true,reason:'Blocco di collaudo.'});
+   assert.equal((await getDoc(doc(subject.db,'accounts',subject.uid))).get('status'),'blocked');
+   await moderator.call('adminSetStatus',{targetUid:subject.uid,blocked:false,reason:'Sblocco di collaudo.'});
+   assert.equal((await getDoc(doc(subject.db,'accounts',subject.uid))).get('status'),'pending');
   });
   await t.test('admin blocks app access immediately with an existing Auth session, then unblocks',async()=>{
    await moderator.call('adminSetStatus',{targetUid:bob.uid,blocked:true,reason:'Blocco di prova motivato.'});assert.equal((await authServer.getUser(bob.uid)).disabled,false);
    await assert.rejects(getDoc(doc(bob.db,'profiles',alice.uid)),denied);await assert.rejects(bob.call('sendMessage',{matchId,messageId:'global-block-msg-0001',text:'Blocked'}),denied);
    await assert.rejects(bob.call('saveFilters',{ageMin:18,ageMax:99,gender:'Tutti',city:'',intentions:[]}),denied);
    await bob.call('initializeAccount');assert.equal((await getDoc(doc(bob.db,'accounts',bob.uid))).get('status'),'blocked');
-   await moderator.call('adminSetStatus',{targetUid:bob.uid,blocked:false,reason:'Sblocco di prova motivato.'});await bob.call('sendMessage',{matchId,messageId:'global-unblock-msg-01',text:'Sbloccato.'});
+   await moderator.call('adminSetStatus',{targetUid:bob.uid,blocked:false,reason:'Sblocco di prova motivato.'});
+   assert.equal((await getDoc(doc(bob.db,'accounts',bob.uid))).get('status'),'pending');
+   await bob.call('initializeAccount');
+   await bob.call('sendMessage',{matchId,messageId:'global-unblock-msg-01',text:'Sbloccato.'});
    await assert.rejects(moderator.call('adminSetStatus',{targetUid:moderator.uid,blocked:true,reason:'Self block'}),denied);
   });
   await t.test('stale admin claims cannot bypass role revocation',async()=>{
-   await server.doc(`accounts/${moderator.uid}`).update({role:'user'});await assert.rejects(getDoc(doc(moderator.db,'accounts',bob.uid)),denied);await server.doc(`accounts/${moderator.uid}`).update({role:'admin'});
+   const reports = () => getDocs(query(collection(moderator.db,'reports'),limit(5)));
+   assert.ok((await reports()).size);
+   await server.doc(`accounts/${moderator.uid}`).update({role:'user'});
+   await assert.rejects(reports(),deniedByRules);
+   await server.doc(`accounts/${moderator.uid}`).update({role:'admin'});
   });
   await t.test('admin unblocking cannot republish a profile whose invitation was revoked', async () => {
    await moderator.call('adminSetStatus', {targetUid:bob.uid,blocked:true,reason:'Blocco di prova motivato.'});
@@ -308,6 +355,8 @@ test('Firebase direct: real SDK, Auth tokens, Rules and offline administration',
     await invite.update({active:true});
    }
    await unblock();
+   assert.equal((await profile.get()).get('visible'), false);
+   await bob.call('initializeAccount');
    assert.equal((await profile.get()).get('visible'), true);
   });
   await t.test('closing a match ends chat without reopening it on repeated likes', async () => {
@@ -380,6 +429,35 @@ test('Firebase direct: real SDK, Auth tokens, Rules and offline administration',
    await run(process.execPath,['admin-tools/scripts/cleanup.mjs','--project','demo-easy-d8','--emulator','--all','--apply'],{cwd:process.cwd(),env:process.env});
    for(const name of['expired','errored'])assert.equal((await server.doc(`deletionJobs/test-${name}`).get()).get('status'),'complete');
   });
+  await t.test('cleanup rejects ambiguous selection and skips an inconsistent job while completing valid jobs', async () => {
+   const inconsistent = await client('cleanup-inconsistent');
+   const valid = await client('cleanup-valid');
+   const otherJob = server.doc(`deletionJobs/${inconsistent.uid}`);
+   const validJob = server.doc(`deletionJobs/${valid.uid}`);
+   const command = ['admin-tools/scripts/cleanup.mjs', '--project', 'demo-easy-d8', '--emulator', '--all', '--apply'];
+   try {
+    await otherJob.set({ targetUid: inconsistent.uid, requestedBy: inconsistent.uid, status: 'queued', attempts: 0 });
+    await valid.call('requestAccountDeletion');
+    await assert.rejects(run(process.execPath, [...command, '--target', valid.uid]), error => /un solo selettore/.test(error.stderr));
+    assert.equal((await validJob.get()).get('status'), 'queued');
+    await assert.rejects(run(process.execPath, command), error => {
+     assert.equal(error.code, 1);
+     assert.match(error.stderr, /non corrisponde a un account in eliminazione/);
+     assert.match(error.stdout, /Completati 1, rinviati 0, da verificare 1/);
+     const inconsistentIndex = error.stdout.indexOf(inconsistent.uid);
+     assert.ok(inconsistentIndex >= 0 && inconsistentIndex < error.stdout.indexOf(valid.uid));
+     return true;
+    });
+    assert.equal((await otherJob.get()).get('status'), 'queued');
+    assert.equal((await otherJob.get()).get('attempts'), 0);
+    assert.ok(await authServer.getUser(inconsistent.uid));
+    assert.equal((await validJob.get()).get('status'), 'complete');
+    await assert.rejects(authServer.getUser(valid.uid), error => error.code === 'auth/user-not-found');
+   } finally {
+    await otherJob.delete();
+    await server.doc(`betaInvites/${inconsistent.uid}`).delete();
+   }
+  });
   await t.test('an invited account loses access while its changed email is unverified',async()=>{
    const c=await client('email-change');await c.call('saveProfile',profile('Email change'));
    await authServer.updateUser(c.uid,{emailVerified:false});await c.auth.currentUser.reload();await c.auth.currentUser.getIdToken(true);
@@ -401,7 +479,21 @@ test('Firebase direct: real SDK, Auth tokens, Rules and offline administration',
   await t.test('legacy migration is preview-first, preserves data and converts private birth dates',async()=>{
    const id='legacy-account';await authServer.createUser({uid:id,email:'legacy@example.test',password:'Local-Only-Password!',emailVerified:true});await server.doc(`accounts/${id}`).set({email:'legacy@example.test',role:'user',status:'active',profileComplete:true,birthDate:'1996-04-20',preferences:{ageMin:18,ageMax:99,gender:'Tutti',city:'',intentions:[],visible:true},createdAt:FieldValue.serverTimestamp(),updatedAt:FieldValue.serverTimestamp()});await server.doc(`profiles/${id}`).set({name:'Legacy',age:30,bio:'',city:'Osimo',gender:'Uomo',intentions:['Solo se c’è intesa'],imageUrl:'',visible:true,status:'active',verified:false,createdAt:FieldValue.serverTimestamp(),updatedAt:FieldValue.serverTimestamp()});
    const legacyMatch=`${id}~${alice.uid}`;await server.doc(`blocks/${id}~${alice.uid}`).set({fromUid:id,toUid:alice.uid,participants:[id,alice.uid],createdAt:FieldValue.serverTimestamp()});await server.doc(`matches/${legacyMatch}`).set({members:[id,alice.uid],memberProfiles:{[id]:{name:'Legacy',age:30,city:'Osimo',imageUrl:''},[alice.uid]:{name:'Alice',age:30,city:'Osimo',imageUrl:''}},status:'blocked',lastMessage:'Old message',createdAt:FieldValue.serverTimestamp(),updatedAt:FieldValue.serverTimestamp()});
+   const messageId = 'legacy-report-msg-001';
+   const reportId = `${legacyMatch}~${messageId}~${alice.uid}`;
+   const legacyReport = server.doc(`reports/${reportId}`);
+   const receipt = doc(alice.db,'reportReceipts',reportId);
+   await legacyReport.set({ fromUid:alice.uid,targetUid:id,matchId:legacyMatch,messageId,status:'dismissed',
+    reviewedBy:moderator.uid,resolution:'Nota interna del caso sintetico',reviewedAt:FieldValue.serverTimestamp() });
    const args=['admin-tools/scripts/migrate.mjs','--project','demo-easy-d8','--emulator'];await run(process.execPath,args,{env:process.env});assert.equal((await server.doc(`accounts/${id}`).get()).get('birthDate'),'1996-04-20');await run(process.execPath,[...args,'--apply'],{env:process.env});const a=(await server.doc(`accounts/${id}`).get()).data();assert.equal(a.schemaVersion,2);assert.equal(a.birthDate.toDate().toISOString().slice(0,10),'1996-04-20');assert.equal((await server.doc(`profiles/${id}`).get()).get('name'),'Legacy');assert.equal((await server.doc(`matches/${legacyMatch}`).get()).get('status'),'active');
+   const migratedReceipt = (await getDoc(receipt)).data();
+   assert.deepEqual(Object.keys(migratedReceipt).sort(),['caseReference','fromUid','status']);
+   assert.equal(migratedReceipt.status,'dismissed');
+   assert.equal((await legacyReport.get()).get('resolution'),'Nota interna del caso sintetico');
+   assert.deepEqual(await alice.call('reportMessage',{matchId:legacyMatch,messageId,targetUid:id,category:'other',reason:''}),
+    {caseReference:migratedReceipt.caseReference,status:'dismissed',alreadyReported:true});
+   await run(process.execPath,[...args,'--apply'],{env:process.env});
+   assert.deepEqual((await getDoc(receipt)).data(),migratedReceipt);
    await server.doc(`betaInvites/${id}`).set({active:true});
    const c=await client('legacy-container',true,false);await signInWithEmailAndPassword(c.auth,'legacy@example.test','Local-Only-Password!');await c.call('initializeAccount');
    assert.equal((await getDoc(doc(c.db,'accounts',id))).get('status'),'pending');
@@ -412,20 +504,39 @@ test('Firebase direct: real SDK, Auth tokens, Rules and offline administration',
    assert.equal((await server.doc(`matches/${legacyMatch}`).get()).get('memberProfiles'),undefined);
    await c.call('sendMessage',{matchId:legacyMatch,messageId:'migrated-message-0001',text:'Dopo la migrazione.'});assert.equal((await server.doc(`matches/${legacyMatch}/messages/migrated-message-0001`).get()).get('text'),'Dopo la migrazione.');
   });
-  await t.test('trusted export reserves one writer and delivery unblocks deletion', async () => {
+  await t.test('a verified external export can precede queued deletion, reserves one writer, and releases deletion on delivery', async () => {
    const subject = await client('privacy-owner');
    await subject.call('saveProfile', profile('Privacy owner'));
-   await subject.call('requestDataExport');
+   const ownReceipt = await subject.call('reportProfile', {
+    targetUid: alice.uid, category: 'other', reason: 'Dettaglio sintetico non esportato con la ricevuta.',
+   });
    await subject.call('requestAccountDeletion');
    const privacy = server.doc(`privacyRequests/${subject.uid}`);
    const job = server.doc(`deletionJobs/${subject.uid}`);
    const invoke = (script, ...flags) => run(process.execPath, [`admin-tools/scripts/${script}.mjs`, '--project', 'demo-easy-d8', '--emulator', ...flags]);
    const cleanup = () => invoke('cleanup', '--target', subject.uid, '--apply');
+   const register = (...flags) => invoke('privacy-export', '--uid', subject.uid, '--register', ...flags);
+   await assert.rejects(subject.call('requestDataExport'), deniedByRules);
+   await register();
+   assert.equal((await privacy.get()).exists, false);
+   await job.update({ status: 'processing', owner: 'synthetic-active-lease', leaseExpiresAt: AdminTimestamp.fromMillis(Date.now() + 60_000) });
+   await assert.rejects(register('--apply'), error => /Lo stato corrente non consente questa azione/.test(error.stderr));
+   assert.equal((await privacy.get()).exists, false);
+   await job.update({ status: 'queued', owner: FieldValue.delete(), leaseExpiresAt: FieldValue.delete() });
+   await register('--apply');
+   assert.equal((await privacy.get()).get('status'), 'open');
    await assert.rejects(cleanup(), error => /attesa/.test(error.stdout));
    await assert.rejects(invoke('set-admin', '--email', subject.email), error => /Account in eliminazione/.test(error.stderr));
    assert.equal((await job.get()).get('status'), 'queued');
    assert.equal((await server.doc(`accounts/${subject.uid}`).get()).get('role'), 'user');
    assert.ok(await authServer.getUser(subject.uid));
+   const caseReference = randomUUID();
+   const report = server.doc('reports/privacy-owner-report');
+   const index = server.doc(`reportReferences/${caseReference}`);
+   const reportReceipt = server.doc(`reportReceipts/${report.id}`);
+   await report.set({ fromUid: alice.uid, targetUid: subject.uid, caseReference, status: 'open' });
+   await index.set({ reportId: report.id, fromUid: alice.uid });
+   await reportReceipt.set({ fromUid: alice.uid, caseReference, status: 'open' });
    const local = await mkdtemp(join(tmpdir(), 'easyd8-privacy-'));
    try {
     const outputs = ['first.json', 'second.json'].map(name => join(local, name));
@@ -435,21 +546,19 @@ test('Firebase direct: real SDK, Auth tokens, Rules and offline administration',
     assert.equal(files.length, 1);
     const file = join(local, files[0]);
     if (process.platform !== 'win32') assert.equal((await stat(file)).mode & 0o777, 0o600);
-    assert.equal(JSON.parse(await readFile(file, 'utf8')).identity.uid, subject.uid);
+    const exported = JSON.parse(await readFile(file, 'utf8'));
+    assert.equal(exported.identity.uid, subject.uid);
+    assert.deepEqual(exported.reportReceipts, [{ caseReference: ownReceipt.caseReference, status: 'open' }]);
     assert.equal((await privacy.get()).get('status'), 'generated');
     assert.equal((await privacy.get()).get('deliveredAt'), undefined);
     await assert.rejects(cleanup(), error => /attesa/.test(error.stdout));
     await invoke('privacy-export', '--uid', subject.uid, '--delivered', '--apply');
     assert.ok((await privacy.get()).get('deliveredAt'));
-    const caseReference = randomUUID();
-    const report = server.doc('reports/privacy-owner-report');
-    const index = server.doc(`reportReferences/${caseReference}`);
-    await report.set({ fromUid: alice.uid, targetUid: subject.uid, caseReference, status: 'open' });
-    await index.set({ reportId: report.id, fromUid: alice.uid });
     await cleanup();
     assert.equal((await privacy.get()).exists, false);
     assert.equal((await report.get()).exists, false);
     assert.equal((await index.get()).exists, false);
+    assert.equal((await reportReceipt.get()).exists, false);
     assert.deepEqual(Object.keys((await job.get()).data()).sort(), ['completedAt', 'createdAt', 'status']);
     await assert.rejects(authServer.getUser(subject.uid), error => error.code === 'auth/user-not-found');
    } finally { await rm(local, { recursive: true, force: true }); }
@@ -459,6 +568,7 @@ test('Firebase direct: real SDK, Auth tokens, Rules and offline administration',
    const caseReference = randomUUID();
    const report = server.doc('reports/expired-privacy-report');
    const index = server.doc(`reportReferences/${caseReference}`);
+   const reportReceipt = server.doc(`reportReceipts/${report.id}`);
    const hold = server.doc('caseHolds/retention-check');
    const audit = server.doc('adminAudit/legacy-reason');
    const legacy = server.doc('privacyRequests/legacy-undelivered');
@@ -466,6 +576,7 @@ test('Firebase direct: real SDK, Auth tokens, Rules and offline administration',
    const batch = server.batch();
    batch.set(report, { status: 'resolved', reviewedAt: old, caseReference });
    batch.set(index, { reportId: report.id, fromUid: alice.uid });
+   batch.set(reportReceipt, { fromUid: alice.uid, caseReference, status: 'resolved' });
    batch.set(hold, { note: 'Nota fittizia per la prova', reviewAt: old });
    batch.set(audit, { reason: 'Dettaglio fittizio precedente', createdAt: FieldValue.serverTimestamp() });
    batch.set(legacy, { status: 'complete', completedAt: old, updatedAt: old });
@@ -477,6 +588,7 @@ test('Firebase direct: real SDK, Auth tokens, Rules and offline administration',
    await run(process.execPath, [...args, '--apply']);
    assert.equal((await report.get()).exists, false);
    assert.equal((await index.get()).exists, false);
+   assert.equal((await reportReceipt.get()).exists, false);
    assert.ok((await hold.get()).exists);
    assert.ok((await audit.get()).exists);
    assert.equal((await audit.get()).get('reason'), undefined);

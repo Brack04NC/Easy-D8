@@ -46,10 +46,21 @@ function watchAccount(db: Database, uid: string, publish: (patch: Partial<Sessio
   function fail(error: unknown) {
     if (active) publish({ stage: "account", error: errorMessage(error) });
   }
+  function initialize() {
+    void call("initializeAccount").then(() => {
+      initialized = true;
+      update();
+    }, fail);
+  }
 
   const stopAccount = onSnapshot(doc(db, "accounts", uid), { includeMetadataChanges: true }, snapshot => {
     if (!active || snapshot.metadata.fromCache || snapshot.metadata.hasPendingWrites) return;
+    const wasBlocked = account?.status === "blocked";
     account = snapshot.exists() ? accountRecord(snapshot.data()) : null;
+    if (wasBlocked && account?.status === "pending") {
+      initialized = false;
+      initialize();
+    }
     if (account?.status === "blocked" || account?.status === "deleting") {
       stopProfile?.();
       stopProfile = undefined;
@@ -66,10 +77,7 @@ function watchAccount(db: Database, uid: string, publish: (patch: Partial<Sessio
     update();
   }, fail);
 
-  void call("initializeAccount").then(() => {
-    initialized = true;
-    update();
-  }, fail);
+  initialize();
 
   return () => {
     active = false;
@@ -83,42 +91,49 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   const [revision, setRevision] = useState(0);
   useEffect(() => {
     let stopSession: (() => void) | undefined;
+    let observedUid: string | undefined;
+    let observedAccess: string | undefined;
+    let tokenSequence = 0;
     const { auth, db } = firebaseServices();
     const stopAuth = onIdTokenChanged(auth, user => {
-      stopSession?.();
-      setState({ ...initialState, user, stage: user ? "loading" : "signed-out" });
+      const request = ++tokenSequence;
+      if (!user || observedUid !== user.uid) {
+        stopSession?.();
+        stopSession = undefined;
+        observedUid = user?.uid;
+        observedAccess = undefined;
+        setState({ ...initialState, user, stage: user ? "loading" : "signed-out" });
+      }
       if (!user) return;
 
-      let active = true;
-      let stopInvite: (() => void) | undefined;
-      let stopAccount: (() => void) | undefined;
-      const publish = (patch: Partial<SessionState>) => {
-        if (active) setState(old => ({ ...old, ...patch }));
-      };
-      const closeAccount = (patch: Partial<SessionState>) => {
-        stopAccount?.();
-        stopAccount = undefined;
-        publish({ ...initialState, user, ...patch });
-      };
-      stopSession = () => {
-        active = false;
-        stopInvite?.();
-        stopAccount?.();
-      };
-
       void user.getIdTokenResult().then(token => {
-        if (!active) return;
-        if (token.signInProvider !== "password") {
-          publish({ stage: "password-required" });
-          return;
-        }
-        if (token.claims.email_verified !== true) {
-          publish({ stage: "verify-email" });
+        if (request !== tokenSequence) return;
+        const password = token.signInProvider === "password";
+        const verified = token.claims.email_verified === true;
+        const adminClaim = token.claims.admin === true;
+        const access = JSON.stringify([password, verified, adminClaim, token.claims.email ?? null]);
+        if (access === observedAccess) return;
+        observedAccess = access;
+        stopSession?.();
+        stopSession = undefined;
+
+        if (!password || !verified) {
+          setState({ ...initialState, user, stage: password ? "verify-email" : "password-required" });
           return;
         }
 
-        publish({ stage: "checking-invite" });
-        stopInvite = onSnapshot(doc(db, "betaInvites", user.uid), { includeMetadataChanges: true }, snapshot => {
+        let active = true;
+        let stopAccount: (() => void) | undefined;
+        const publish = (patch: Partial<SessionState>) => {
+          if (active) setState(old => ({ ...old, ...patch }));
+        };
+        const closeAccount = (patch: Partial<SessionState>) => {
+          stopAccount?.();
+          stopAccount = undefined;
+          publish({ ...initialState, user, ...patch });
+        };
+        setState({ ...initialState, user, stage: "checking-invite" });
+        const stopInvite = onSnapshot(doc(db, "betaInvites", user.uid), { includeMetadataChanges: true }, snapshot => {
           if (snapshot.metadata.fromCache || snapshot.metadata.hasPendingWrites) {
             if (stopAccount) closeAccount({ stage: "checking-invite" });
             return;
@@ -128,14 +143,26 @@ export function SessionProvider({ children }: { children: ReactNode }) {
             return;
           }
           if (!stopAccount) {
-            publish({ stage: "loading", adminClaim: token.claims.admin === true });
+            publish({ stage: "loading", adminClaim });
             stopAccount = watchAccount(db, user.uid, publish);
           }
         }, error => closeAccount({ stage: "checking-invite", error: errorMessage(error) }));
-      }, error => publish({ error: errorMessage(error) }));
+        stopSession = () => {
+          active = false;
+          stopInvite();
+          stopAccount?.();
+        };
+      }, error => {
+        if (request !== tokenSequence) return;
+        stopSession?.();
+        stopSession = undefined;
+        observedAccess = undefined;
+        setState({ ...initialState, user, error: errorMessage(error) });
+      });
     });
 
     return () => {
+      tokenSequence++;
       stopAuth();
       stopSession?.();
     };

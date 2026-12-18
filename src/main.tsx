@@ -3,11 +3,15 @@ import { createRoot } from "react-dom/client";
 import { Capacitor } from "@capacitor/core";
 import "./styles.css";
 import "./real.css";
+
+declare const __EASY_D8_BETA_ORIGIN__: string | null;
+const approvedOrigin = __EASY_D8_BETA_ORIGIN__;
+const approvedHost = approvedOrigin === null || window.location.origin === approvedOrigin;
 const Screen = lazy(import.meta.env.VITE_APP_MODE === "demo" ? () => import("./DemoApp") : () => import("./App"));
 createRoot(document.getElementById("root")!).render(<StrictMode><Suspense fallback={<main className="site auth-site"><div className="auth-shell"><h1>Easy-D8</h1><p role="status">Prepariamo il tuo spazio…</p></div></main>}>
-  <Screen />
+  {approvedHost ? <Screen /> : <main className="site auth-site"><div className="auth-shell"><h1>Indirizzo della beta</h1><p>Apri Easy-D8 dall’indirizzo indicato nel tuo invito.</p></div></main>}
 </Suspense></StrictMode>);
-if (import.meta.env.PROD && !Capacitor.isNativePlatform() && "serviceWorker" in navigator) {
+if (approvedHost && import.meta.env.PROD && !Capacitor.isNativePlatform() && "serviceWorker" in navigator) {
   let registration: Promise<ServiceWorkerRegistration> | undefined;
   const register = () => registration ??= navigator.serviceWorker
     .register(`${import.meta.env.BASE_URL}sw.js`, { updateViaCache: "none" })

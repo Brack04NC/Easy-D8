@@ -34,6 +34,14 @@ type ChatMessage = {
   time: string;
 };
 
+type Filters = {
+  distance: number;
+  ageMin: number;
+  ageMax: number;
+  verifiedOnly: boolean;
+  intentions: string[];
+};
+
 const initialMessages: ChatMessage[] = [
   {
     id: 1,
@@ -285,6 +293,10 @@ function writePreference(key: string, value: string) {
   try { localStorage.setItem(key, value); } catch { /* Session state still works. */ }
 }
 
+function toggleChoice(choices: string[], choice: string) {
+  return choices.includes(choice) ? choices.filter(item => item !== choice) : [...choices, choice];
+}
+
 export default function DemoApp({ notice = "Demo · persone e interazioni fittizie" }: { notice?: string } = {}) {
   const [ready, setReady] = useState(false);
   const [ageConfirmed, setAgeConfirmed] = useState(false);
@@ -299,18 +311,16 @@ export default function DemoApp({ notice = "Demo · persone e interazioni fittiz
   const [cardDirection, setCardDirection] = useState<"left" | "right" | null>(
     null,
   );
-  const [filtersOpen, setFiltersOpen] = useState(false);
-  const [safetyOpen, setSafetyOpen] = useState(false);
-  const [matchOpen, setMatchOpen] = useState(false);
+  const [filterDraft, setFilterDraft] = useState<Filters | null>(null);
+  const [safetyTarget, setSafetyTarget] = useState<{ profileId?: string } | null>(null);
+  const [matchedProfileId, setMatchedProfileId] = useState<string | null>(null);
+  const [chatProfileId, setChatProfileId] = useState(demoProfiles[0].id);
   const [notificationsOpen, setNotificationsOpen] = useState(false);
-  const [distance, setDistance] = useState(20);
-  const [ageMin, setAgeMin] = useState(24);
-  const [ageMax, setAgeMax] = useState(38);
+  const [preferredDistance, setPreferredDistance] = useState(20);
   const [toast, setToast] = useState("");
   const [threads, setThreads] = useState<Record<string, ChatMessage[]>>({});
-  const [messageDraft, setMessageDraft] = useState("");
+  const [messageDrafts, setMessageDrafts] = useState<Record<string, string>>({});
   const [profileVisible, setProfileVisible] = useState(true);
-  const [verifiedOnly, setVerifiedOnly] = useState(true);
   const [approximateLocation, setApproximateLocation] = useState(true);
   const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const onboardingTitle = useRef<HTMLHeadingElement>(null);
@@ -320,7 +330,9 @@ export default function DemoApp({ notice = "Demo · persone e interazioni fittiz
 
   const { profiles: loadedProfiles, source, sourceMessage } = useDiscoveryProfiles(ready && ageConfirmed && onboarded);
   const [blockedProfiles, setBlockedProfiles] = useState<string[]>([]);
-  const [appliedFilters, setAppliedFilters] = useState({ distance: 80, ageMin: 18, ageMax: 70, verifiedOnly: false, intentions: [] as string[] });
+  const [appliedFilters, setAppliedFilters] = useState<Filters>({
+    distance: 80, ageMin: 18, ageMax: 70, verifiedOnly: true, intentions: [],
+  });
   const discoveryProfiles = useMemo(() => loadedProfiles.filter(person => {
     const km = Number.parseFloat(person.distance);
     return !blockedProfiles.includes(person.id)
@@ -329,21 +341,23 @@ export default function DemoApp({ notice = "Demo · persone e interazioni fittiz
       && (!appliedFilters.verifiedOnly || person.verified)
       && (!appliedFilters.intentions.length || person.intentions.some(i => appliedFilters.intentions.includes(i)));
   }), [loadedProfiles, appliedFilters, blockedProfiles]);
-  const profiles = activeTab === "discover" ? discoveryProfiles : demoProfiles.filter(p => !blockedProfiles.includes(p.id));
-  const activeProfileIndex = profiles.length ? profileIndex % profiles.length : 0;
-  const profile = profiles[activeProfileIndex] ?? demoProfiles[0];
+  const profile = discoveryProfiles.length ? discoveryProfiles[profileIndex % discoveryProfiles.length] : null;
+  const matchProfiles = demoProfiles.filter(person => !blockedProfiles.includes(person.id));
+  const chatProfile = matchProfiles.find(person => person.id === chatProfileId);
+  const matchedProfile = matchProfiles.find(person => person.id === matchedProfileId);
   const demoInteractions = activeTab !== "discover" || source === "demo";
   useAndroidBack(() => {
-    if (filtersOpen) { setFiltersOpen(false); return true; }
-    if (safetyOpen) { setSafetyOpen(false); return true; }
-    if (matchOpen) { setMatchOpen(false); return true; }
+    if (filterDraft) { setFilterDraft(null); return true; }
+    if (safetyTarget) { setSafetyTarget(null); return true; }
+    if (matchedProfile) { setMatchedProfileId(null); return true; }
     if (notificationsOpen) { setNotificationsOpen(false); return true; }
     if (ageConfirmed && !onboarded && onboardingStep > 0) { setOnboardingStep(s => s - 1); return true; }
     if (activeTab !== "discover") { setActiveTab("discover"); return true; }
     return false;
   });
-  const isSaved = savedProfiles.includes(profile.id);
-  const messages = threads[profile.id] ?? initialMessages;
+  const isSaved = profile ? savedProfiles.includes(profile.id) : false;
+  const messages = threads[chatProfileId] ?? initialMessages;
+  const messageDraft = messageDrafts[chatProfileId] ?? "";
 
   useLayoutEffect(() => {
     onboardingTitle.current?.focus({ preventScroll: true });
@@ -358,7 +372,7 @@ export default function DemoApp({ notice = "Demo · persone e interazioni fittiz
   useLayoutEffect(() => {
     const viewport = messagesViewport.current;
     if (viewport) viewport.scrollTop = viewport.scrollHeight;
-  }, [activeTab, profile.id, messages]);
+  }, [activeTab, chatProfileId, messages]);
 
   useEffect(() => {
     const hydrationTimer = window.setTimeout(() => {
@@ -402,12 +416,12 @@ export default function DemoApp({ notice = "Demo · persone e interazioni fittiz
   };
 
   const advanceProfile = (direction: "left" | "right") => {
-    if (cardDirection) {
+    if (cardDirection || !discoveryProfiles.length) {
       return;
     }
     setCardDirection(direction);
     window.setTimeout(() => {
-      setProfileIndex((current) => (current + 1) % profiles.length);
+      setProfileIndex((current) => (current + 1) % discoveryProfiles.length);
       setCardDirection(null);
     }, 260);
   };
@@ -418,6 +432,7 @@ export default function DemoApp({ notice = "Demo · persone e interazioni fittiz
   };
 
   const handleSave = () => {
+    if (!profile) return;
     setSavedProfiles((current) =>
       current.includes(profile.id)
         ? current.filter((id) => id !== profile.id)
@@ -427,25 +442,30 @@ export default function DemoApp({ notice = "Demo · persone e interazioni fittiz
   };
 
   const handleInterest = () => {
+    if (!profile || cardDirection) return;
     if (!demoInteractions) { showToast("L’invio di interessi non è ancora attivo per i profili Firebase."); return; }
     setCardDirection("right");
     window.setTimeout(() => {
       setCardDirection(null);
-      setMatchOpen(true);
+      setMatchedProfileId(profile.id);
     }, 260);
   };
 
   const toggleIntention = (intention: string) => {
-    setSelectedIntentions((current) =>
-      current.includes(intention)
-        ? current.filter((item) => item !== intention)
-        : [...current, intention],
-    );
+    setSelectedIntentions(current => toggleChoice(current, intention));
+  };
+
+  const openFilters = () => setFilterDraft(appliedFilters);
+
+  const openChat = (profileId: string) => {
+    setChatProfileId(profileId);
+    setActiveTab("messages");
   };
 
   const finishOnboarding = () => {
     writePreference("easy-d8-onboarded", "true");
     focusDiscovery.current = true;
+    setAppliedFilters(current => ({ ...current, distance: preferredDistance }));
     setOnboarded(true);
     showToast("Profilo demo configurato");
   };
@@ -453,11 +473,9 @@ export default function DemoApp({ notice = "Demo · persone e interazioni fittiz
   const sendMessage = (event: FormEvent) => {
     event.preventDefault();
     const text = messageDraft.trim();
-    if (!text) {
-      return;
-    }
-    setThreads((current) => ({ ...current, [profile.id]: [
-      ...(current[profile.id] ?? initialMessages),
+    if (!text || !chatProfile) return;
+    setThreads((current) => ({ ...current, [chatProfile.id]: [
+      ...(current[chatProfile.id] ?? initialMessages),
       {
         id: Date.now(),
         from: "me",
@@ -468,7 +486,7 @@ export default function DemoApp({ notice = "Demo · persone e interazioni fittiz
         }),
       },
     ] }));
-    setMessageDraft("");
+    setMessageDrafts(current => ({ ...current, [chatProfile.id]: "" }));
   };
 
   const screenTitle = useMemo(() => {
@@ -535,7 +553,7 @@ export default function DemoApp({ notice = "Demo · persone e interazioni fittiz
                   type="button"
                   className="icon-button"
                   aria-label="Apri filtri"
-                  onClick={() => setFiltersOpen(true)}
+                  onClick={openFilters}
                 >
                   <Icon name="filter" />
                 </button>
@@ -558,12 +576,12 @@ export default function DemoApp({ notice = "Demo · persone e interazioni fittiz
           {activeTab === "discover" && (
             <section className="discover-view" aria-label="Scopri persone">
               <p className="source-banner" role="status">{source === "demo" ? "Demo · persone e interazioni fittizie" : sourceMessage}</p>
-              {profiles.length === 0 ? (
+              {!profile ? (
                 <div className="empty-state">
                   <Icon name="compass" size={36} />
                   <h3>{source === "connecting" ? "Caricamento profili…" : "Nessun profilo da mostrare"}</h3>
                   <p>{source === "firebase-error" ? "La lettura dei profili non è disponibile. Riprova tra poco." : "Puoi modificare i filtri. Se hai collegato Firebase, controlla anche che esistano profili validi e visibili."}</p>
-                  <button className="outline-button" onClick={() => source === "firebase-error" ? window.location.reload() : setFiltersOpen(true)}>{source === "firebase-error" ? "Riprova" : "Modifica filtri"}</button>
+                  <button className="outline-button" onClick={() => source === "firebase-error" ? window.location.reload() : openFilters()}>{source === "firebase-error" ? "Riprova" : "Modifica filtri"}</button>
                 </div>
               ) : <>
               <article
@@ -602,7 +620,7 @@ export default function DemoApp({ notice = "Demo · persone e interazioni fittiz
                   type="button"
                   className="profile-more"
                   aria-label={"Azioni per " + profile.name}
-                  onClick={() => setSafetyOpen(true)}
+                  onClick={() => setSafetyTarget({ profileId: profile.id })}
                 >
                   <Icon name="more" />
                 </button>
@@ -632,19 +650,19 @@ export default function DemoApp({ notice = "Demo · persone e interazioni fittiz
                 onClick={() => setActiveTab("matches")}
               >
                 <span className="avatar-stack" aria-hidden="true">
-                  {profiles.slice(0, 3).map((person) => (
+                  {discoveryProfiles.slice(0, 3).map((person) => (
                     <img key={person.id} src={person.image} alt="" />
                   ))}
-                  {profiles.length > 3 && <span>+{profiles.length - 3}</span>}
+                  {discoveryProfiles.length > 3 && <span>+{discoveryProfiles.length - 3}</span>}
                 </span>
-                <strong>{profiles.length} persone affini vicino a te</strong>
+                <strong>{discoveryProfiles.length} persone affini vicino a te</strong>
                 <Icon name="chevron" />
               </button>
 
               <button
                 type="button"
                 className="info-row consent-row"
-                onClick={() => setSafetyOpen(true)}
+                onClick={() => setSafetyTarget({ profileId: profile.id })}
               >
                 <span className="gradient-icon">
                   <Icon name="shield" size={25} />
@@ -687,19 +705,16 @@ export default function DemoApp({ notice = "Demo · persone e interazioni fittiz
                   <span className="eyebrow">NUOVI</span>
                   <h3>Persone compatibili</h3>
                 </div>
-                <span className="counter">{profiles.length}</span>
+                <span className="counter">{matchProfiles.length}</span>
               </div>
 
               <div className="match-grid">
-                {profiles.map((person, index) => (
+                {matchProfiles.map((person) => (
                   <button
                     type="button"
                     className="match-card"
                     key={person.id}
-                    onClick={() => {
-                      setProfileIndex(index);
-                      setActiveTab("messages");
-                    }}
+                    onClick={() => openChat(person.id)}
                   >
                     <img src={person.image} alt="" />
                     <span className="match-card__gradient" />
@@ -719,8 +734,8 @@ export default function DemoApp({ notice = "Demo · persone e interazioni fittiz
                 </div>
               </div>
 
-              {profiles.slice(0, 2).map((person, index) => (
-                <button key={person.id} type="button" className="conversation-card" onClick={() => { setProfileIndex(index); setActiveTab("messages"); }}>
+              {matchProfiles.slice(0, 2).map((person) => (
+                <button key={person.id} type="button" className="conversation-card" onClick={() => openChat(person.id)}>
                   <img src={person.image} alt="" />
                   <span><strong>{person.name}</strong><small>Apri la conversazione dimostrativa</small></span>
                   <Icon name="chevron" />
@@ -730,23 +745,23 @@ export default function DemoApp({ notice = "Demo · persone e interazioni fittiz
           )}
 
           {activeTab === "messages" && (
-            <section className="chat-view demo-chat-view" aria-label={"Chat con " + profile.name}>
+            <section className="chat-view demo-chat-view" aria-label={chatProfile ? "Chat con " + chatProfile.name : "Messaggi"}>
               <p className="source-banner">Chat demo · i messaggi restano in questa sessione e non vengono inviati</p>
-              {profiles.length === 0 ? <div className="empty-state"><h3>Nessuna conversazione disponibile</h3><p>Hai nascosto tutti i profili demo in questa sessione.</p></div> : <>
+              {!chatProfile ? <div className="empty-state"><h3>Nessuna conversazione disponibile</h3><p>Vai a Match per scegliere una conversazione demo.</p></div> : <>
               <div className="chat-person">
-                <img src={profile.image} alt="" />
+                <img src={chatProfile.image} alt="" />
                 <span>
-                  <strong>{profile.name}</strong>
+                  <strong>{chatProfile.name}</strong>
                   <small>
                     <i />
-                    {profile.online ? "Online ora" : "Attiva oggi"}
+                    {chatProfile.online ? "Online ora" : "Attiva oggi"}
                   </small>
                 </span>
                 <button
                   type="button"
                   className="icon-button"
                   aria-label="Opzioni chat"
-                  onClick={() => setSafetyOpen(true)}
+                  onClick={() => setSafetyTarget({ profileId: chatProfile.id })}
                 >
                   <Icon name="more" />
                 </button>
@@ -781,7 +796,10 @@ export default function DemoApp({ notice = "Demo · persone e interazioni fittiz
                 <input
                   id="message-input"
                   value={messageDraft}
-                  onChange={(event) => setMessageDraft(event.target.value)}
+                  onChange={(event) => {
+                    const value = event.target.value;
+                    setMessageDrafts(current => ({ ...current, [chatProfile.id]: value }));
+                  }}
                   placeholder="Scrivi un messaggio rispettoso…"
                   autoComplete="off"
                 />
@@ -867,8 +885,8 @@ export default function DemoApp({ notice = "Demo · persone e interazioni fittiz
                     <small>Riduce account falsi e comportamenti scorretti</small>
                   </span>
                   <Toggle
-                    checked={verifiedOnly}
-                    onChange={() => setVerifiedOnly((value) => !value)}
+                    checked={appliedFilters.verifiedOnly}
+                    onChange={() => setAppliedFilters(current => ({ ...current, verifiedOnly: !current.verifiedOnly }))}
                     label="Cambia filtro profili verificati"
                   />
                 </div>
@@ -888,7 +906,7 @@ export default function DemoApp({ notice = "Demo · persone e interazioni fittiz
               <button
                 type="button"
                 className="safety-center-button"
-                onClick={() => setSafetyOpen(true)}
+                onClick={() => setSafetyTarget({})}
               >
                 <Icon name="shield" />
                 <span>
@@ -1037,14 +1055,14 @@ export default function DemoApp({ notice = "Demo · persone e interazioni fittiz
                 <div className="range-card">
                   <span>
                     <strong>Distanza massima</strong>
-                    <b>{distance} km</b>
+                    <b>{preferredDistance} km</b>
                   </span>
                   <input
                     type="range"
                     min="2"
                     max="80"
-                    value={distance}
-                    onChange={(event) => setDistance(Number(event.target.value))}
+                    value={preferredDistance}
+                    onChange={(event) => setPreferredDistance(Number(event.target.value))}
                     aria-label="Distanza massima"
                   />
                 </div>
@@ -1122,8 +1140,8 @@ export default function DemoApp({ notice = "Demo · persone e interazioni fittiz
         </Modal>
       )}
 
-      {filtersOpen && (
-        <Modal className="modal-backdrop modal-backdrop--sheet" labelledBy="filters-title" onClose={() => setFiltersOpen(false)}>
+      {filterDraft && (
+        <Modal className="modal-backdrop modal-backdrop--sheet" labelledBy="filters-title" onClose={() => setFilterDraft(null)}>
           <section className="sheet">
             <div className="sheet__handle" />
             <header>
@@ -1134,7 +1152,7 @@ export default function DemoApp({ notice = "Demo · persone e interazioni fittiz
               <button
                 type="button"
                 className="icon-button"
-                onClick={() => setFiltersOpen(false)}
+                onClick={() => setFilterDraft(null)}
                 aria-label="Chiudi filtri"
               >
                 <Icon name="close" />
@@ -1144,14 +1162,14 @@ export default function DemoApp({ notice = "Demo · persone e interazioni fittiz
             <div className="range-card">
               <span>
                 <strong>Distanza massima</strong>
-                <b>{distance} km</b>
+                <b>{filterDraft.distance} km</b>
               </span>
               <input
                 type="range"
                 min="2"
                 max="80"
-                value={distance}
-                onChange={(event) => setDistance(Number(event.target.value))}
+                value={filterDraft.distance}
+                onChange={(event) => setFilterDraft({ ...filterDraft, distance: Number(event.target.value) })}
                 aria-label="Distanza massima"
               />
             </div>
@@ -1160,33 +1178,33 @@ export default function DemoApp({ notice = "Demo · persone e interazioni fittiz
               <span>
                 <strong>Fascia d’età</strong>
                 <b>
-                  {ageMin}–{ageMax}
+                  {filterDraft.ageMin}–{filterDraft.ageMax}
                 </b>
               </span>
               <label>
-                Da {ageMin}
+                Da {filterDraft.ageMin}
                 <input
                   type="range"
                   min="18"
                   max="60"
-                  value={ageMin}
-                  aria-label={`Età minima, da ${ageMin}`}
-                  onChange={(event) =>
-                    setAgeMin(Math.min(Number(event.target.value), ageMax - 1))
-                  }
+                  value={filterDraft.ageMin}
+                  aria-label={`Età minima, da ${filterDraft.ageMin}`}
+                  onChange={(event) => setFilterDraft({
+                    ...filterDraft, ageMin: Math.min(Number(event.target.value), filterDraft.ageMax - 1),
+                  })}
                 />
               </label>
               <label>
-                Fino a {ageMax}
+                Fino a {filterDraft.ageMax}
                 <input
                   type="range"
                   min="19"
                   max="70"
-                  value={ageMax}
-                  aria-label={`Età massima, fino a ${ageMax}`}
-                  onChange={(event) =>
-                    setAgeMax(Math.max(Number(event.target.value), ageMin + 1))
-                  }
+                  value={filterDraft.ageMax}
+                  aria-label={`Età massima, fino a ${filterDraft.ageMax}`}
+                  onChange={(event) => setFilterDraft({
+                    ...filterDraft, ageMax: Math.max(Number(event.target.value), filterDraft.ageMin + 1),
+                  })}
                 />
               </label>
             </div>
@@ -1202,8 +1220,8 @@ export default function DemoApp({ notice = "Demo · persone e interazioni fittiz
                 ].map((item) => (
                   <Pill
                     key={item}
-                    active={selectedIntentions.includes(item)}
-                    onClick={() => toggleIntention(item)}
+                    active={filterDraft.intentions.includes(item)}
+                    onClick={() => setFilterDraft({ ...filterDraft, intentions: toggleChoice(filterDraft.intentions, item) })}
                   >
                     {item}
                   </Pill>
@@ -1217,8 +1235,8 @@ export default function DemoApp({ notice = "Demo · persone e interazioni fittiz
                 <small>Consigliato per la tua sicurezza</small>
               </span>
               <Toggle
-                checked={verifiedOnly}
-                onChange={() => setVerifiedOnly((value) => !value)}
+                checked={filterDraft.verifiedOnly}
+                onChange={() => setFilterDraft({ ...filterDraft, verifiedOnly: !filterDraft.verifiedOnly })}
                 label="Cambia filtro profili verificati"
               />
             </div>
@@ -1227,8 +1245,8 @@ export default function DemoApp({ notice = "Demo · persone e interazioni fittiz
               type="button"
               className="primary-cta"
               onClick={() => {
-                setFiltersOpen(false);
-                setAppliedFilters({ distance, ageMin, ageMax, verifiedOnly, intentions: [...selectedIntentions] });
+                setAppliedFilters(filterDraft);
+                setFilterDraft(null);
                 setProfileIndex(0);
                 showToast("Filtri applicati ai profili caricati");
               }}
@@ -1239,14 +1257,14 @@ export default function DemoApp({ notice = "Demo · persone e interazioni fittiz
         </Modal>
       )}
 
-      {safetyOpen && (
-        <Modal className="modal-backdrop" labelledBy="safety-title" onClose={() => setSafetyOpen(false)}>
+      {safetyTarget && (
+        <Modal className="modal-backdrop" labelledBy="safety-title" onClose={() => setSafetyTarget(null)}>
           <section className="dialog-card safety-dialog">
             <button
               type="button"
               className="dialog-close"
               aria-label="Chiudi"
-              onClick={() => setSafetyOpen(false)}
+              onClick={() => setSafetyTarget(null)}
             >
               <Icon name="close" />
             </button>
@@ -1273,24 +1291,29 @@ export default function DemoApp({ notice = "Demo · persone e interazioni fittiz
                 Primo incontro sempre in luogo pubblico
               </span>
             </div>
-            <button
+            {safetyTarget.profileId && <button
               type="button"
               className="outline-button"
               onClick={() => {
-                setSafetyOpen(false);
-                setBlockedProfiles(current => [...current, profile.id]);
+                const profileId = safetyTarget.profileId;
+                if (!profileId) return;
+                setSafetyTarget(null);
+                setBlockedProfiles(current => [...current, profileId]);
+                if (chatProfileId === profileId) {
+                  setChatProfileId(matchProfiles.find(person => person.id !== profileId)?.id ?? "");
+                }
                 setActiveTab("discover");
                 setProfileIndex(0);
                 showToast("Profilo nascosto in questa sessione: nessun blocco sul server.");
               }}
             >
               Blocca questo profilo
-            </button>
+            </button>}
             <button
               type="button"
               className="danger-text"
               onClick={() => {
-                setSafetyOpen(false);
+                setSafetyTarget(null);
                 showToast("Segnalazione simulata: non è stata inviata a un moderatore.");
               }}
             >
@@ -1300,19 +1323,19 @@ export default function DemoApp({ notice = "Demo · persone e interazioni fittiz
         </Modal>
       )}
 
-      {matchOpen && (
-        <Modal className="modal-backdrop" labelledBy="match-title" onClose={() => setMatchOpen(false)}>
+      {matchedProfile && (
+        <Modal className="modal-backdrop" labelledBy="match-title" onClose={() => setMatchedProfileId(null)}>
           <section className="dialog-card match-dialog">
             <div className="match-glow" />
             <div className="matched-avatars">
               <span className="my-avatar">ED</span>
-              <img src={profile.image} alt="" />
+              <img src={matchedProfile.image} alt="" />
               <span className="match-heart">
                 <Icon name="heart" size={24} />
               </span>
             </div>
             <span className="eyebrow">MATCH DIMOSTRATIVO</span>
-            <h2 id="match-title">Match demo con {profile.name}!</h2>
+            <h2 id="match-title">Match demo con {matchedProfile.name}!</h2>
             <p>
               Questa è una simulazione. Nessun interesse è stato inviato a una persona reale.
             </p>
@@ -1320,8 +1343,8 @@ export default function DemoApp({ notice = "Demo · persone e interazioni fittiz
               type="button"
               className="primary-cta"
               onClick={() => {
-                setMatchOpen(false);
-                setActiveTab("messages");
+                setMatchedProfileId(null);
+                openChat(matchedProfile.id);
               }}
             >
               <Icon name="message" />
@@ -1331,7 +1354,7 @@ export default function DemoApp({ notice = "Demo · persone e interazioni fittiz
               type="button"
               className="text-button"
               onClick={() => {
-                setMatchOpen(false);
+                setMatchedProfileId(null);
                 advanceProfile("right");
               }}
             >

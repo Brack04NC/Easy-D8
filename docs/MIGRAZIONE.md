@@ -2,14 +2,14 @@
 
 La versione precedente scriveva tramite un backend. La 0.5 usa SDK Web e nuove regole. Mantiene le raccolte principali, ma introduce schemaVersion=2, emailLower/emailVerified negli account e data di nascita privata come Timestamp UTC. Le preferenze e i dati pubblici restano separati.
 
-Se non esistono account reali non devi eseguire una migrazione. Profili demo inseriti a mano non diventano automaticamente utenti: un profilo reale deve corrispondere a un'identità Authentication e a un documento accounts con lo stesso UID.
+Per un database nuovo senza dati precedenti puoi partire con i nuovi schemi. Un profilo deve corrispondere a un’identità Authentication e a un documento `accounts` con lo stesso UID.
 
 Per riusare i dati in una beta già avviata, verifica durante l’anteprima il limite di 20 inviti attivi, inclusi quelli amministrativi. Revoca individualmente gli eventuali inviti eccedenti prima di migrare. Esegui lo script anche se gli account sono già in schema 2. La migrazione riconcilia la directory riservata, popola gli slot di scoperta e allinea la visibilità dei profili. L’accettazione delle regole correnti e il consenso al matching restano azioni personali, da completare nella versione corrente dell’app.
 
 Se esistono utenti reali:
 
 1. Conserva una copia della vecchia release e un backup dei dati e delle configurazioni, con gli strumenti di backup già a tua disposizione. Lo script non crea un backup; l'export gestito Firestore può richiedere fatturazione.
-2. Pianifica una breve manutenzione. Ferma i vecchi server/worker e impedisci l'accesso al vecchio frontend durante il passaggio. Non mantenere in scrittura versioni diverse.
+2. Pianifica una breve manutenzione. Ferma i vecchi server e worker e sospendi le scritture client a livello di regole Firestore durante il passaggio. Anche una scheda con il vecchio service worker può raggiungere Firestore dopo lo spegnimento del frontend. Applica la migrazione dal terminale Admin autorizzato.
 3. Configura gli strumenti locali come descritto in ADMIN.md.
 4. Esegui l'anteprima:
 
@@ -23,13 +23,13 @@ npm --prefix admin-tools run migrate -- --project ID_PROGETTO_BETA
 npm --prefix admin-tools run migrate -- --project ID_PROGETTO_BETA --apply
 ```
 
-6. Distribuisci le nuove regole e gli indici.
+6. Prima di distribuire le nuove regole, controlla il conteggio delle ricevute nell’anteprima e completa la migrazione delle segnalazioni esistenti. Il comando conserva il riferimento di caso già valido, assegna un riferimento quando manca e crea la ricevuta con autore, riferimento ed esito. Note e identificativo del moderatore rimangono nella segnalazione privata. Distribuisci quindi le nuove regole e gli indici.
 
 ```sh
 npx firebase deploy --only firestore:rules,firestore:indexes --project ID_PROGETTO_BETA
 ```
 
-7. Attendi gli indici, pubblica su [Cloudflare Pages](BETA_CLOUDFLARE.md) e prova con un account ordinario invitato e un admin prima di riaprire. I documenti migrati richiedono comunque un invito per accedere.
+7. Attendi gli indici, pubblica su [Cloudflare Pages](BETA_CLOUDFLARE.md) e prova con un account ordinario invitato e un admin prima di riaprire. Chi ha aperto la PWA precedente deve chiudere tutte le schede e le finestre e riaprire la nuova versione prima di inviare altre segnalazioni. Verifica una nuova segnalazione e una ricevuta storica da entrambe le sessioni. I documenti migrati richiedono comunque un invito per accedere.
 
 La migrazione verifica che esista l'identità Auth, converte la data, sincronizza email/stato e conserva profili, match e messaggi. Gli account già schemaVersion 2 vengono saltati. Prima di iniziare le scritture viene costruito e validato il piano dei record vecchi; errori di date o identità mancanti interrompono la preparazione. Le scritture sono atomiche per singolo account/profilo, non per tutto il database. Se il processo si interrompe, puoi rieseguirlo: salta gli account già convertiti.
 

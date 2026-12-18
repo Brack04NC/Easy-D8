@@ -12,5 +12,6 @@ export async function deleteReport(tx: Transaction, report: DocumentSnapshot): P
     const index = await tx.get(report.ref.firestore.doc(`reportReferences/${reference}`));
     if (index.get("reportId") === report.id) tx.delete(index.ref);
   }
+  tx.delete(report.ref.firestore.doc(`reportReceipts/${report.id}`));
   tx.delete(report.ref);
 }

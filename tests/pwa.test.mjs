@@ -10,7 +10,7 @@ function worker(scope, files, { fetch, caches, ...lifecycle }) {
     addEventListener: (type, handler) => { listeners[type] = handler; },
     ...lifecycle,
   };
-  vm.runInNewContext(renderServiceWorker(files, 'test'), { self, URL, Response, caches, fetch });
+  vm.runInNewContext(renderServiceWorker(files, 'test'), { self, URL, Request, Response, caches, fetch });
   function intercept(url, method = 'GET', mode = 'cors') {
     let response;
     listeners.fetch({ request: { url, method, mode }, respondWith: value => { response = value; } });
@@ -63,6 +63,26 @@ test('PWA public routes use the network first and their own exact offline HTML',
   }
 });
 
+test('PWA navigation stays on the active release while an update is waiting', async () => {
+  const scope = 'https://demo.test/Easy-D8/';
+  let fetches = 0;
+  let indexCached = true;
+  const { intercept } = worker(scope, ['index.html'], {
+    caches: { open: async () => ({ match: async () => indexCached ? new Response('active release') : undefined }) },
+    fetch: async () => {
+      fetches++;
+      return new Response('network release');
+    },
+  });
+  for (const url of [scope, scope + 'index.html', scope + '?source=home']) {
+    assert.equal(await (await intercept(url, 'GET', 'navigate')).text(), 'active release');
+  }
+  assert.equal(fetches, 0);
+  indexCached = false;
+  assert.equal(await (await intercept(scope, 'GET', 'navigate')).text(), 'network release');
+  assert.equal(fetches, 1);
+});
+
 test('PWA waits through install and cleans only its own earlier caches on activation', async () => {
   const scope = 'https://demo.test/Easy-D8/';
   const prefix = 'easy-d8-' + encodeURIComponent(scope) + '-';
@@ -72,7 +92,10 @@ test('PWA waits through install and cleans only its own earlier caches on activa
   let claimed = false;
   const { dispatch } = worker(scope, ['index.html'], {
     caches: {
-      open: async () => ({ addAll: async files => assert.deepEqual(Array.from(files), [scope + 'index.html']) }),
+      open: async () => ({ addAll: async requests => {
+        assert.deepEqual(Array.from(requests, request => request.url), [scope + 'index.html']);
+        assert.equal(requests[0].cache, 'reload');
+      } }),
       keys: async () => [previous, prefix + 'test', unrelated],
       delete: async key => deleted.push(key),
     },

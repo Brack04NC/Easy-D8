@@ -1,8 +1,9 @@
 import { parseArgs } from 'node:util';
+import { randomUUID } from 'node:crypto';
 import { initializeApp, applicationDefault, deleteApp } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
 import { getFirestore, Timestamp, FieldValue } from 'firebase-admin/firestore';
-import { activeInvites, betaCapacity, discoverySlots, guardProject, matchingConsented, syncDirectory } from './trusted-project.mjs';
+import { activeInvites, betaCapacity, discoverySlots, guardProject, matchingConsented, syncDirectory, validUid } from './trusted-project.mjs';
 
 const { values: { project, emulator, apply } } = parseArgs({ options: {
   project: { type: 'string' }, emulator: { type: 'boolean' }, apply: { type: 'boolean' },
@@ -14,6 +15,16 @@ const auth = getAuth(app);
 const now = () => FieldValue.serverTimestamp();
 const overCapacity = `Trovati più di ${betaCapacity} inviti attivi. Revoca gli inviti in eccesso prima della migrazione.`;
 const avatars = ['violet', 'rose', 'blue', 'green'];
+const caseReferencePattern = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
+function receiptFor(report) {
+  const { fromUid, status, caseReference } = report.data();
+  if (typeof fromUid !== 'string' || !validUid.test(fromUid) || !['open', 'resolved', 'dismissed'].includes(status) ||
+      (caseReference !== undefined && (typeof caseReference !== 'string' || !caseReferencePattern.test(caseReference)))) {
+    throw new Error('Dati storici di una segnalazione da verificare prima della migrazione.');
+  }
+  return { fromUid, status, caseReference: caseReference ?? randomUUID() };
+}
 
 function ageAt(birth, today) {
   const date = birth.toDate();
@@ -22,8 +33,9 @@ function ageAt(birth, today) {
 }
 
 try {
-  const [accounts, profiles, matches, invites] = await Promise.all([
+  const [accounts, profiles, matches, invites, reports, receipts, references] = await Promise.all([
     db.collection('accounts').get(), db.collection('profiles').get(), db.collection('matches').get(), activeInvites(db).get(),
+    db.collection('reports').get(), db.collection('reportReceipts').get(), db.collection('reportReferences').get(),
   ]);
   if (invites.size > betaCapacity) throw new Error(overCapacity);
   const invited = new Set(invites.docs.map(doc => doc.id));
@@ -83,7 +95,22 @@ try {
     if (old.status === 'blocked') patch.status = 'active';
     if (Object.keys(patch).length) matchPlan.set(match, patch);
   }
-  console.log(`Account da aggiornare: ${accountPlan.size}; profili: ${profilePlan.size}; match: ${matchPlan.size}; inviti attivi: ${invited.size}.`);
+  const receiptsById = new Map(receipts.docs.map(doc => [doc.id, doc.data()]));
+  const referencesById = new Map(references.docs.map(doc => [doc.id, doc.data()]));
+  const seenReferences = new Set();
+  const reportPlan = new Map();
+  for (const report of reports.docs) {
+    const receipt = receiptFor(report);
+    const previous = receiptsById.get(report.id);
+    const index = referencesById.get(receipt.caseReference);
+    if (seenReferences.has(receipt.caseReference) || (index && (index.reportId !== report.id || index.fromUid !== receipt.fromUid))) {
+      throw new Error('Riferimento storico di una segnalazione da verificare.');
+    }
+    seenReferences.add(receipt.caseReference);
+    if (!index || !previous || Object.keys(previous).length !== 3 ||
+        Object.entries(receipt).some(([field, value]) => previous[field] !== value)) reportPlan.set(report, receipt);
+  }
+  console.log(`Account da aggiornare: ${accountPlan.size}; profili: ${profilePlan.size}; match: ${matchPlan.size}; ricevute: ${reportPlan.size}; inviti attivi: ${invited.size}.`);
   if (apply) {
     const changedDiscovery = accountPlan.size > 0 || profilePlan.size > 0;
     for (const [uid, { account, patch }] of accountPlan) {
@@ -97,6 +124,19 @@ try {
     }
     for (const { profile, patch } of profilePlan.values()) await profile.ref.update(patch, { lastUpdateTime: profile.updateTime });
     for (const [match, patch] of matchPlan) await match.ref.update(patch, { lastUpdateTime: match.updateTime });
+    for (const [report, receipt] of reportPlan) {
+      const applied = await db.runTransaction(async tx => {
+        const indexRef = db.doc(`reportReferences/${receipt.caseReference}`);
+        const [current, index] = await tx.getAll(report.ref, indexRef);
+        if (!current.updateTime?.isEqual(report.updateTime) ||
+            (index.exists && (index.get('reportId') !== report.id || index.get('fromUid') !== receipt.fromUid))) return false;
+        if (!current.get('caseReference')) tx.update(report.ref, { caseReference: receipt.caseReference });
+        if (!index.exists) tx.create(indexRef, { reportId: report.id, fromUid: receipt.fromUid });
+        tx.set(db.doc(`reportReceipts/${report.id}`), receipt);
+        return true;
+      });
+      if (!applied) throw new Error('Una segnalazione è cambiata durante la migrazione. Ripeti l’anteprima.');
+    }
     await db.runTransaction(async tx => {
       const directory = await tx.get(db.doc('betaDirectory/current'));
       const current = await tx.get(activeInvites(db));

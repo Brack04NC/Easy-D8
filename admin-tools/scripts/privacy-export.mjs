@@ -55,9 +55,10 @@ function ownFields(data, names) {
 }
 
 async function userExport(generationId) {
-  const [user, accountDoc, profileDoc, inviteDoc, matches] = await Promise.all([
+  const [user, accountDoc, profileDoc, inviteDoc, matches, receipts] = await Promise.all([
     auth.getUser(uid), db.doc(`accounts/${uid}`).get(), db.doc(`profiles/${uid}`).get(),
     db.doc(`betaInvites/${uid}`).get(), db.collection('matches').where('members', 'array-contains', uid).get(),
+    db.collection('reportReceipts').where('fromUid', '==', uid).select('caseReference', 'status').get(),
   ]);
   const account = accountDoc.data();
   const authoredChat = [];
@@ -76,6 +77,7 @@ async function userExport(generationId) {
     matchingConsent: ownFields(account?.matchingConsent, ['version', 'acceptedAt', 'withdrawnAt']),
     profile: ownFields(profileDoc.data(), ['name', 'age', 'bio', 'city', 'gender', 'intentions', 'avatarId', 'visible', 'verified', 'status', 'createdAt', 'updatedAt']),
     betaInvite: ownFields(inviteDoc.data(), ['active', 'createdAt', 'updatedAt']),
+    reportReceipts: receipts.docs.map(receipt => ownFields(receipt.data(), ['caseReference', 'status'])),
     authoredChat,
   };
 }
@@ -98,8 +100,9 @@ async function writePrivateFile(data) {
 
 function stateAllows(data, job) {
   const status = data?.status;
-  if (action === 'register') return !job && (!data || privacyRequestResolved(data));
-  if (action === 'generate') return status === 'open' && (!job || job.status === 'queued');
+  const deletionNotStarted = !job || job.status === 'queued';
+  if (action === 'register') return deletionNotStarted && (!data || privacyRequestResolved(data));
+  if (action === 'generate') return status === 'open' && deletionNotStarted;
   if (action === 'confirm-generated' || action === 'reset-processing') return status === 'processing';
   const legacy = status === 'complete' && !privacyRequestResolved(data);
   if (action === 'delivered') return status === 'generated' || legacy;

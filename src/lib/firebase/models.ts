@@ -31,9 +31,9 @@ export type Report = {
   status: "open" | "resolved" | "dismissed"; createdAt: string; matchId?: string; messageId?: string;
   caseReference?: string; resolution?: string; reviewedBy?: string; reviewedAt?: string; hideMessage?: boolean;
 };
-export type AdminUser = { uid: string; account: Account | null; profile: PublicProfile | null };
-export type AdminDetail = AdminUser & {
-  authentication: { email: string; emailVerified: boolean; disabled: boolean; providers: string[]; createdAt: string; lastSignInAt: string | null } | null;
+export type AdminDetail = {
+  uid: string;
+  profile: Omit<PublicProfile, "uid"> | null;
   reports: Report[];
   deletion: { status: "queued" | "processing" | "error" | "complete"; attempts: number; error?: string } | null;
 };

@@ -41,16 +41,15 @@ La revoca del ruolo nel database blocca l'accesso admin anche se un token preced
 
 ## Funzioni del pannello
 
-- Elenco di tutti gli account **dell'app**, inclusi quelli con profilo ancora da completare, a pagine di 25.
-- Ricerca per email esatta e filtro locale sui risultati caricati.
-- Esame di profilo, email, data di nascita privata, stato e ultime 50 segnalazioni ricevute.
+- Coda delle segnalazioni aperte e ricerca per riferimento di caso.
+- Scheda di moderazione per UID, raggiungibile anche dalla segnalazione. Mostra il profilo disponibile, le ultime 50 segnalazioni associate e lo stato dell’eventuale cancellazione.
 - Consultazione del singolo messaggio collegato al caso, decisione motivata su una segnalazione e oscuramento del messaggio tramite risoluzione.
 - Blocco/sblocco con motivo; registro delle azioni immutabile dai client.
 - Richiesta di eliminazione con conferma dell'UID e stato del job.
 
-La lettura amministrativa dei messaggi è limitata al singolo elemento collegato alla segnalazione. Il pannello non espone password o hash e protegge da blocco e cancellazione del proprio account amministrativo o di un altro amministratore. I ruoli si gestiscono dallo strumento fidato.
+Le regole Firestore riservano il documento privato dell’account al suo titolare anche in presenza del ruolo di moderatore. La lettura amministrativa dei messaggi è limitata al singolo elemento collegato al caso aperto. Il segnalante riceve il riferimento e lo stato del caso. La motivazione interna e l’identificativo del moderatore rimangono nel documento riservato. Le regole proteggono gli amministratori da blocco e cancellazione tramite pannello.
 
-L'elenco riguarda i documenti accounts inizializzati dall'app. Un'identità presente soltanto nella console Auth, che non ha mai completato l'inizializzazione dell'app, si gestisce dalla console Firebase. Il dato emailVerified nel dettaglio è quello sincronizzato dall'ultimo token verificato nelle regole; non è una lettura in tempo reale dell'Admin SDK.
+Per bloccare o chiedere la cancellazione di un account senza profilo, apri la scheda usando l’UID già verificato dal gestore. La consultazione dell’email e la gestione delle sole identità Authentication richiedono l’accesso fidato del gestore. Lo sblocco riporta l’account in attesa. La sessione verificata dell’utente controlla nuovamente invito, profilo e consenso prima di ripristinare la visibilità.
 
 ## Esportazione
 
@@ -69,7 +68,7 @@ Dopo la consegna sicura e documentata, registra lo stato `complete` con la data 
 npm --prefix admin-tools run privacy:export -- --project ID_PROGETTO_BETA --uid UID --delivered --apply
 ```
 
-Per una richiesta esterna, verifica l’identità tramite il canale privacy approvato. Prima di un eventuale job di cancellazione registra la richiesta verificata con `--register --apply`. Registra `closed` solo se il richiedente ha ritirato la richiesta o se è stata evasa separatamente e hai documentato l’esito. Usa rispettivamente `--close --resolution withdrawn --apply` o `--close --resolution fulfilled-outside --apply`.
+Per una richiesta esterna, verifica l’identità tramite il canale privacy approvato e registra la richiesta con `--register --apply`. Puoi farlo anche mentre il job di cancellazione è `queued`. Se la registrazione riesce, il job attende la consegna o la chiusura dell’esportazione. Se il job ha già iniziato l’elaborazione, la CLI rifiuta la registrazione. Gestisci quel caso tramite il canale privacy e verifica quali dati sono ancora disponibili. Registra `closed` solo se il richiedente ha ritirato la richiesta o se è stata evasa separatamente e hai documentato l’esito. Usa rispettivamente `--close --resolution withdrawn --apply` o `--close --resolution fulfilled-outside --apply`.
 
 Se la preparazione si interrompe, controlla prima che il processo sia terminato. Per confermare un file già scritto usa `--confirm-generated --output /percorso/privato/esportazione.json --apply`. Il file deve corrispondere alla prenotazione corrente e all’UID. Se il file valido manca, rimuovi con la procedura locale eventuali file `.partial` e usa `--reset-processing --apply` per riaprire la richiesta. Tutte le azioni offrono un’anteprima omettendo `--apply`.
 
@@ -117,6 +116,8 @@ Per tutte le richieste in attesa (al massimo 100 per esecuzione, poi ripeti):
 npm --prefix admin-tools run cleanup -- --project ID_PROGETTO_BETA --all
 npm --prefix admin-tools run cleanup -- --project ID_PROGETTO_BETA --all --apply
 ```
+
+Usa un solo selettore per esecuzione. Con `--all --apply` la CLI esamina ciascun job del lotto e riepiloga quelli completati, rinviati e da verificare. Un job incoerente viene segnalato e gli altri job restano elaborabili. Il comando esce con codice diverso da zero se almeno un job è in attesa di esportazione o richiede un intervento.
 
 Lo strumento disabilita e revoca l’accesso Auth, elimina account, profilo, preferenze, salvataggi, profili passati, interessi, match, messaggi, blocchi e segnalazioni collegati, rimuove i riferimenti nei salvataggi e passaggi altrui e infine cancella l’identità Auth. Riesamina per conto proprio eventuali copie di recupero esterne e la conservazione eccezionale.
 

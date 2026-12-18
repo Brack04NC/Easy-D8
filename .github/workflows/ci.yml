@@ -33,6 +33,9 @@ jobs:
       - run: npm run typecheck
       - run: npm test
       - run: npm run test:integration
+      - run: npx playwright install --with-deps chromium
+      - run: npm run test:browser
+      - run: node --test tests/beta-build.test.mjs
       - name: Build demo without Firebase
         run: npm run build:demo
       - name: Build connected beta with synthetic Firebase configuration

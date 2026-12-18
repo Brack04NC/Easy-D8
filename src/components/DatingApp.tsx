@@ -1,9 +1,9 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
-import { collection, limit, onSnapshot, orderBy, query } from "firebase/firestore";
+import { useEffect, useLayoutEffect, useRef, useState, type FormEvent } from "react";
+import { collection, doc, limit, onSnapshot, orderBy, query } from "firebase/firestore";
 import { doc as lookupDoc, getDoc as getLookupDoc } from "firebase/firestore/lite";
 import { useSession } from "@/hooks/use-session";
 import { useLiveData } from "@/hooks/use-live-data";
-import { matchingConsentIsCurrent } from "@/lib/domain";
+import { directionId, matchingConsentIsCurrent, pairId } from "@/lib/domain";
 import { useAndroidBack } from "@/lib/native";
 import { firebaseServices, usingEmulators } from "@/lib/firebase/client";
 import { logout } from "@/lib/firebase/authentication";
@@ -22,6 +22,14 @@ type SafetyTarget = { kind: "general" } | { kind: "profile"; uid: string; matchI
   { kind: "message"; uid: string; matchId: string; messageId: string };
 type ReportReceipt = { caseReference: string; status: "open" | "resolved" | "dismissed"; alreadyReported: boolean };
 type DiscoveryFilters = Omit<Preferences, "visible">;
+const chatHistoryLimit = 100;
+type InterestStatus = "checking" | "ready" | "sent" | "unavailable";
+const interestLabel: Record<InterestStatus, string> = {
+  checking: "Verifica dell’interesse…",
+  ready: "Mi interessa",
+  sent: "Interesse inviato",
+  unavailable: "Interesse non disponibile",
+};
 const reportCategories: Record<ReportCategory, string> = {
   content: "Contenuti vietati",
   harassment: "Molestie o minacce",
@@ -30,6 +38,38 @@ const reportCategories: Record<ReportCategory, string> = {
   scam: "Truffa o tentativo di frode",
   other: "Altro",
 };
+
+function useOutgoingInterest(uid: string, peerUid: string | undefined, hasMatch: boolean) {
+  const [interest, setInterest] = useState<{ peerUid: string; status: InterestStatus }>();
+  const status = interest?.peerUid === peerUid ? interest?.status : undefined;
+
+  useEffect(() => {
+    if (!peerUid || hasMatch) return;
+    const { db } = firebaseServices();
+    return onSnapshot(doc(db, "likes", directionId(uid, peerUid)), { includeMetadataChanges: true }, snapshot => {
+      if (snapshot.metadata.hasPendingWrites) return;
+      setInterest({ peerUid, status: snapshot.metadata.fromCache ? "checking" : snapshot.exists() ? "sent" : "ready" });
+    }, () => setInterest({ peerUid, status: "unavailable" }));
+  }, [uid, peerUid, hasMatch]);
+
+  useEffect(() => {
+    if (!peerUid || hasMatch || status !== "sent") return;
+    const { db } = firebaseServices();
+    let active = true;
+    let completing = false;
+    const stop = onSnapshot(doc(db, "likes", directionId(peerUid, uid)), { includeMetadataChanges: true }, snapshot => {
+      if (snapshot.metadata.fromCache || snapshot.metadata.hasPendingWrites || !snapshot.exists() || completing) return;
+      completing = true;
+      // The first browser can finish the match if the second lost its connection after recording interest.
+      void call("completeMatch", { targetUid: peerUid }).catch(() => {
+        if (active) completing = false;
+      });
+    }, () => { /* Eligibility can change while the profile is open. */ });
+    return () => { active = false; stop(); };
+  }, [uid, peerUid, hasMatch, status]);
+
+  return status ?? "checking";
+}
 
 function Chat({ matchId, otherUid, other, uid, checking, onClose, onSafety }: {
   matchId: string;
@@ -47,6 +87,20 @@ function Chat({ matchId, otherUid, other, uid, checking, onClose, onSafety }: {
   const [sendError, setSendError] = useState("");
   const pending = useRef<{ text: string; id: string } | null>(null);
   const sending = useRef(false);
+  const messagesViewport = useRef<HTMLDivElement>(null);
+  const nearEnd = useRef(true);
+  const lastSentId = useRef<string | null>(null);
+
+  useLayoutEffect(() => {
+    const viewport = messagesViewport.current;
+    if (!viewport || !messages?.length) return;
+    const ownSendVisible = lastSentId.current !== null && messages.some(message => message.id === lastSentId.current);
+    if (ownSendVisible) lastSentId.current = null;
+    if (ownSendVisible || nearEnd.current) {
+      viewport.scrollTop = viewport.scrollHeight;
+      nearEnd.current = true;
+    }
+  }, [messages]);
 
   useEffect(() => {
     if (checking) {
@@ -54,7 +108,7 @@ function Chat({ matchId, otherUid, other, uid, checking, onClose, onSafety }: {
       setReadError("");
       return;
     }
-    const messages = query(collection(firebaseServices().db, "matches", matchId, "messages"), orderBy("createdAt", "desc"), limit(100));
+    const messages = query(collection(firebaseServices().db, "matches", matchId, "messages"), orderBy("createdAt", "desc"), limit(chatHistoryLimit));
     return onSnapshot(messages, { includeMetadataChanges: true }, snapshot => {
       setMessages(snapshot.metadata.fromCache ? null : snapshot.docs.map(record => ({ ...record.data(), id: record.id } as Message)).reverse());
     }, error => {
@@ -68,11 +122,13 @@ function Chat({ matchId, otherUid, other, uid, checking, onClose, onSafety }: {
     const text = draft.trim();
     if (checking || !text || !messages || sending.current) return;
     if (pending.current?.text !== text) pending.current = { text, id: crypto.randomUUID() };
+    const { id } = pending.current;
+    lastSentId.current = id;
     sending.current = true;
     setBusy(true);
     setSendError("");
     try {
-      await call("sendMessage", { matchId, text, messageId: pending.current.id });
+      await call("sendMessage", { matchId, text, messageId: id });
       pending.current = null;
       setDraft("");
     } catch (error) {
@@ -83,7 +139,7 @@ function Chat({ matchId, otherUid, other, uid, checking, onClose, onSafety }: {
     }
   }
 
-  return <div className="chat-view">
+  return <div className="chat-view connected-chat-view">
     <header className="chat-person">
       <button type="button" className="icon-button back-button" aria-label="Torna ai messaggi" onClick={onClose}><Icon name="chevron" /></button>
       <BetaAvatar avatarId={other?.avatarId} name={other?.name} />
@@ -91,9 +147,13 @@ function Chat({ matchId, otherUid, other, uid, checking, onClose, onSafety }: {
       <button type="button" className="icon-button" aria-label="Gestisci il match" onClick={() => onSafety({ kind: "profile", uid: otherUid, matchId })}><Icon name="shield" /></button>
     </header>
     <div className="consent-banner"><Icon name="shield" size={18} /><span>Un match non implica consenso. Parlate dei vostri limiti.</span></div>
-    <div className="chat-messages">
+    <div className="chat-messages" ref={messagesViewport} role="log" aria-label="Messaggi della chat" tabIndex={0} onScroll={event => {
+      const { scrollHeight, scrollTop, clientHeight } = event.currentTarget;
+      nearEnd.current = scrollHeight - scrollTop - clientHeight < 48;
+    }}>
       {(checking || (!messages && !readError)) && <p className="muted" role="status">Caricamento dei messaggi…</p>}
       {!checking && messages?.length === 0 && <p className="muted">Inizia con un saluto, senza pressioni.</p>}
+      {!checking && messages?.length === chatHistoryLimit && <p className="muted">Sono visibili gli ultimi {chatHistoryLimit} messaggi.</p>}
       {!checking && messages?.map(message => <div key={message.id} className={`message-bubble${message.senderUid === uid ? " message-bubble--me" : ""}`}>
         <p>{message.hiddenAt ? "Messaggio rimosso dalla moderazione." : message.text}</p>
         <div className="beta-message-meta">
@@ -264,6 +324,11 @@ export function DatingApp() {
     (!prefs.intentions.length || person.intentions.some(intent => prefs.intentions.includes(intent)))
   );
   const current = discovered[index % Math.max(discovered.length, 1)];
+  const currentMatch = current && live.matches.find(match => match.id === pairId(uid, current.uid));
+  const interest = useOutgoingInterest(uid, tab === "discover" && prefs.visible ? current?.uid : undefined, Boolean(currentMatch));
+  const canOpenCurrentChat = currentMatch?.status === "active" && currentMatch.availability === "available";
+  const currentMatchLabel = currentMatch?.status === "closed" ? "Match chiuso"
+    : canOpenCurrentChat ? "Apri chat" : "Conversazione non disponibile";
   const matches = live.matches.filter(match => match.status === "active");
   const chat = matches.find(match => match.id === chatId && match.availability !== "unavailable");
   const peerUid = chat?.members.find(member => member !== uid);
@@ -374,7 +439,11 @@ export function DatingApp() {
                 setToast(saved ? "Profilo salvato" : "Profilo rimosso dai salvati");
               })}><Icon name="bookmark" />{live.saved.includes(current.uid) ? "Salvato" : "Salva"}</button>
             </div>
-            <button className="primary-cta" disabled={busy || !prefs.visible || !profile} onClick={() => void run(() => interested(current))}><Icon name="heart" />{busy ? "Attendi…" : "Mi interessa"}<Icon name="spark" size={18} /></button>
+            {currentMatch ? <button className="primary-cta" disabled={busy || !canOpenCurrentChat} onClick={() => void run(() => openConversation(currentMatch.id))}>
+              <Icon name="message" />{currentMatchLabel}
+            </button> : <button className="primary-cta" disabled={busy || !prefs.visible || !profile || interest !== "ready"} onClick={() => void run(() => interested(current))}>
+              <Icon name="heart" />{busy ? "Attendi…" : interestLabel[prefs.visible ? interest : "ready"]}<Icon name="spark" size={18} />
+            </button>}
           </> : <div className="empty-state">
             <Icon name="compass" size={40} />
             <h3>{live.loading ? "Caricamento profili…" : "Nessun profilo da mostrare"}</h3>

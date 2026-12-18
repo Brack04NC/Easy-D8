@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from "react";
+import { useRef, useState, type FormEvent } from "react";
 import { login, resetPassword } from "@/lib/firebase/authentication";
 import { errorMessage } from "@/lib/firebase/api";
 import { Icon, Logo } from "./ui";
@@ -10,6 +10,7 @@ export function AuthScreen() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const emailField = useRef<HTMLInputElement>(null);
 
   async function submit(event: FormEvent) {
     event.preventDefault();
@@ -35,7 +36,7 @@ export function AuthScreen() {
     <h1>{reset ? "Imposta o recupera la password" : "Accedi alla beta privata"}</h1>
     <p>{reset ? "Inserisci l’indirizzo email associato al tuo invito." : "Usa l’indirizzo email del tuo invito. Al primo accesso, imposta la password."}</p>
     <form className="real-form" onSubmit={submit}>
-      <label>Email<input type="email" autoComplete="email" required maxLength={254} value={email} onChange={e => setEmail(e.target.value)} /></label>
+      <label>Email<input ref={emailField} type="email" autoComplete="email" required maxLength={254} value={email} onChange={e => setEmail(e.target.value)} /></label>
       {!reset && <label>Password<input type="password" autoComplete="current-password" maxLength={128} required value={password} onChange={e => setPassword(e.target.value)} /></label>}
       {error && <p className="form-error" role="alert">{error}</p>}
       {notice && <p className="form-notice" role="status">{notice}</p>}
@@ -46,6 +47,7 @@ export function AuthScreen() {
       setPassword("");
       setError("");
       setNotice("");
+      emailField.current?.focus();
     }}>{reset ? "Torna all’accesso" : "Imposta o recupera la password"}</button>
   </section>;
 }

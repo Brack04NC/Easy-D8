@@ -55,8 +55,9 @@
 .real-site .chat-person { grid-template-columns: 30px 45px minmax(0, 1fr) auto; padding: 0 0 15px; }
 .real-site .chat-title { margin: 0; font-size: 14px; font-weight: 700; letter-spacing: normal; line-height: 1.42; }
 .back-button svg { transform: rotate(180deg); }
-.real-site .chat-view { min-height: 70dvh; grid-template-rows: auto auto 1fr auto auto; }
-.real-site .chat-messages { padding: 16px 0; }
+.real-site .connected-chat-view { height: 100%; min-height: 0; grid-template-rows: auto auto minmax(96px, 1fr) auto auto; }
+.real-site .chat-messages { min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 16px 0; }
+.real-site .chat-messages:focus-visible { outline: 2px solid #e668ef; outline-offset: -2px; }
 .real-site .message-form { padding: 12px 0; }
 .send-button { display: grid; place-items: center; border-radius: 14px; color: #fff; border: 0; background: var(--action-gradient); }
 .message-bubble { overflow-wrap: anywhere; }

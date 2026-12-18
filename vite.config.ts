@@ -18,7 +18,7 @@ type BetaApproval = {
   documents: Record<typeof legalPages[number], string>;
 };
 
-function httpsOrigin(value: unknown): boolean {
+function httpsOrigin(value: unknown): value is string {
   if (typeof value !== "string") return false;
   try {
     const url = new URL(value);
@@ -58,6 +58,7 @@ function validateBetaApproval(projectId: string) {
       throw new Error(`Il contenuto di /${page}/ differisce da quello approvato. Verifica e aggiorna il record di rilascio.`);
     }
   }
+  return approval.siteOrigin;
 }
 
 function legalDirectoryPages(base: string): Plugin {
@@ -84,6 +85,7 @@ function legalDirectoryPages(base: string): Plugin {
 export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, root, "VITE_");
   const base = env.VITE_BASE_PATH || "/";
+  let betaOrigin: string | null = null;
   if (env.VITE_APP_MODE !== "demo") {
     const required = ["API_KEY", "AUTH_DOMAIN", "PROJECT_ID", "APP_ID"];
     if (required.some(key => !env["VITE_FIREBASE_" + key])) throw new Error("Completa la configurazione Firebase Web, oppure usa npm run build:demo. Leggi docs/BETA_CLOUDFLARE.md.");
@@ -92,10 +94,11 @@ export default defineConfig(({ mode }) => {
     if (env.VITE_APP_MODE !== "connected" || env.VITE_FIREBASE_USE_EMULATORS === "true" || env.VITE_FIREBASE_PROJECT_ID.startsWith("demo-") || (env.VITE_BASE_PATH && env.VITE_BASE_PATH !== "/")) {
       throw new Error("La beta Cloudflare richiede la modalità connected, un progetto Firebase reale e il percorso /.");
     }
-    validateBetaApproval(env.VITE_FIREBASE_PROJECT_ID);
+    betaOrigin = validateBetaApproval(env.VITE_FIREBASE_PROJECT_ID);
   }
   return {
     base,
+    define: { __EASY_D8_BETA_ORIGIN__: JSON.stringify(betaOrigin) },
     plugins: [react(), legalDirectoryPages(base)],
     resolve: { alias: { "@": fileURLToPath(new URL("./src", import.meta.url)) } },
     server: { port: 5173, strictPort: true, allowedHosts: ["terminal.local"] },

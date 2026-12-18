@@ -19,7 +19,8 @@ for (const path of ['privacy/', 'terms/', 'support/']) {
 }
 self.addEventListener('install', event => {
   // Keep the previous worker and its assets until all its clients have closed.
-  event.waitUntil(caches.open(CACHE).then(cache => cache.addAll(CORE)));
+  event.waitUntil(caches.open(CACHE).then(cache =>
+    cache.addAll(CORE.map(url => new Request(url, { cache: 'reload' })))));
 });
 self.addEventListener('activate', event => {
   event.waitUntil(caches.keys().then(keys => Promise.all(keys.filter(key => key.startsWith(PREFIX) && key !== CACHE).map(key => caches.delete(key)))).then(() => self.clients.claim()));
@@ -29,7 +30,13 @@ self.addEventListener('fetch', event => {
   if (event.request.method !== 'GET' || url.origin !== self.location.origin) return;
   if (event.request.mode === 'navigate') {
     const appNavigation = url.pathname === SCOPE.pathname || url.pathname === INDEX.pathname;
-    const offlinePage = appNavigation ? INDEX.href : LEGAL_PAGES.get(url.href);
+    if (appNavigation) {
+      // Serve HTML from the same release as this worker and its cached assets.
+      event.respondWith(caches.open(CACHE).then(async cache =>
+        (await cache.match(INDEX.href)) || fetch(event.request)));
+      return;
+    }
+    const offlinePage = LEGAL_PAGES.get(url.href);
     if (offlinePage) {
       event.respondWith(fetch(event.request).catch(async () => {
         const cache = await caches.open(CACHE);

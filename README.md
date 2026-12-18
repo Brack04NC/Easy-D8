@@ -30,6 +30,8 @@ Gli account locali sono `admin@example.test`, `alice@example.test` e `bob@exampl
 
 Apri l’indirizzo indicato da Vite in due profili browser e accedi come Alice e Bob. Prova a esprimere interesse in entrambe le sessioni, scambia un messaggio fittizio e verificalo dalla terza sessione dopo averlo segnalato. Usa i recapiti sintetici di collaudo e tieni gli emulatori sulla macchina locale.
 
+Alice e Bob hanno già un profilo completo e il consenso registrato. Per provare l’accesso dall’invito usa un nuovo indirizzo `example.test` con la [procedura di invito in emulazione](docs/BETA_OPERAZIONI.md#aprire-e-revocare-un-invito).
+
 ## Verifiche e build
 
 ```sh
@@ -40,6 +42,8 @@ npm run build:demo
 ```
 
 `test:integration` compila gli strumenti Admin e avvia un’istanza separata degli emulatori. Chiudi quelli aperti dai tuoi terminali prima di eseguirlo per liberare le porte. La demo e la build connessa di prova scrivono in `dist/`. Per la distribuzione con dati reali, `npm run build:beta` produce `dist-beta/` dopo i controlli sulla configurazione e sui documenti.
+
+Per ripetere il percorso browser di Alice, Bob e del moderatore, installa Chromium con `npx playwright install chromium`, poi esegui `npm run test:browser` con le porte degli emulatori libere.
 
 ## Beta e amministrazione
 

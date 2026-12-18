@@ -49,7 +49,7 @@ Da [BETA_APPROVAZIONE.example.json](BETA_APPROVAZIONE.example.json) prepara il r
 sha256sum public/privacy/index.html public/terms/index.html public/support/index.html
 ```
 
-Una modifica a una pagina richiede di confrontare testo e hash e di aggiornare l’approvazione. Quando cambiano gli impegni o le finalità cui si riferisce il consenso, aggiorna anche le versioni e collauda la nuova acquisizione con utenti sintetici. Il controllo della build verifica coerenza di configurazione, versione e impronte. L’approvazione dei testi, il dominio e la prova operativa restano decisioni documentate del gestore.
+Una modifica a una pagina richiede di confrontare testo e hash e di aggiornare l’approvazione. Quando cambiano gli impegni o le finalità cui si riferisce il consenso, aggiorna anche le versioni e collauda la nuova acquisizione con utenti sintetici. Il controllo della build verifica coerenza di configurazione, versione e impronte. La build beta avvia l’app connessa e registra il service worker sull’origine HTTPS approvata. Su un alias diverso mostra l’indicazione di aprire l’URL dell’invito. Proteggi anche gli URL alternativi nella configurazione di Cloudflare e ripeti il controllo da una sessione anonima. [Accesso alle anteprime](https://developers.cloudflare.com/pages/configuration/preview-deployments/)
 
 ### Direct Upload manuale
 

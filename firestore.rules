@@ -195,7 +195,7 @@ service cloud.firestore {
         && audit.actorUid == request.auth.uid && audit.targetUid == id && audit.createdAt == request.time
         && profileSynced(id,d)
         && ((old.status != 'deleting' && audit.action == 'block' && d.status == 'blocked')
-          || (old.status != 'deleting' && audit.action == 'unblock' && invited(id) && d.status == ((old.emailVerified && consentedProfile(old)) ? 'active' : 'pending'))
+          || (old.status == 'blocked' && audit.action == 'unblock' && invited(id) && d.status == 'pending')
           || (audit.action == 'delete-request' && d.status == 'deleting' && getAfter(/databases/$(database)/documents/deletionJobs/$(id)).data.status == 'queued'));
     }
     function matchPath(id) { return id.matches('^' + request.auth.uid + '~[A-Za-z0-9_-]{1,128}$') || id.matches('^[A-Za-z0-9_-]{1,128}~' + request.auth.uid + '$'); }
@@ -293,6 +293,16 @@ service cloud.firestore {
       return validCaseReference(reference) && !exists(p)
         && getAfter(p).data.reportId == reportId && getAfter(p).data.fromUid == request.auth.uid;
     }
+    function receiptFitsReport(id, report) {
+      let r = getAfter(/databases/$(database)/documents/reportReceipts/$(id)).data;
+      return r.fromUid == report.fromUid && r.caseReference == report.caseReference && r.status == report.status;
+    }
+    function validReportReceipt(id, d) {
+      let report = getAfter(/databases/$(database)/documents/reports/$(id)).data;
+      let fields = ['fromUid','caseReference','status'];
+      return d.keys().hasAll(fields) && d.keys().hasOnly(fields) && validCaseReference(d.caseReference)
+        && d.fromUid == report.fromUid && d.caseReference == report.caseReference && d.status == report.status;
+    }
     function validReport(id, d) {
       let required = ['fromUid','targetUid','category','reason','status','createdAt','caseReference'];
       return usable() && d.keys().hasAll(required) && d.keys().hasOnly(required.concat(['matchId','messageId']))
@@ -302,19 +312,19 @@ service cloud.firestore {
         && d.status == 'open' && d.createdAt == request.time && spent('reports',id)
         && ((d.keys().hasAll(['matchId','messageId']) && validMessageReport(id,d))
           || (!d.keys().hasAny(['matchId','messageId']) && matchingUser()))
-        && reservedCaseReference(id,d.caseReference);
+        && reservedCaseReference(id,d.caseReference) && receiptFitsReport(id,d);
     }
     function reviewHidesMessage(d) {
       let m = getAfter(/databases/$(database)/documents/matches/$(d.matchId)/messages/$(d.messageId)).data;
       return d.status == 'resolved' && validMatchId(d.matchId) && validMessageId(d.messageId)
         && m.senderUid == d.targetUid && m.text == '' && m.hiddenAt == request.time;
     }
-    function validReview(d) {
+    function validReview(id, d) {
       return admin() && resource.data.status == 'open'
         && d.diff(resource.data).affectedKeys().hasOnly(['status','resolution','reviewedBy','reviewedAt','hideMessage'])
         && d.status in ['resolved','dismissed'] && d.reviewedBy == request.auth.uid && d.reviewedAt == request.time
         && d.resolution is string && d.resolution.size() >= 5 && d.resolution.size() <= 500 && d.hideMessage is bool
-        && (!d.hideMessage || reviewHidesMessage(d));
+        && (!d.hideMessage || reviewHidesMessage(d)) && receiptFitsReport(id,d);
     }
     match /betaInvites/{id} {
       allow get: if own(id);
@@ -337,8 +347,7 @@ service cloud.firestore {
           || (resource.data.windowStartedAt > request.time - duration.value(60,'s') && request.resource.data.windowStartedAt == resource.data.windowStartedAt && request.resource.data.count == resource.data.count + 1));
     }
     match /accounts/{id} {
-      allow get: if (own(id) && invited(id)) || admin();
-      allow list: if admin() && bounded(25);
+      allow get: if own(id) && invited(id);
       allow create: if initialAccount(request.resource.data,id);
       allow update: if updateAccount(id);
       match /{kind}/{target} {
@@ -388,13 +397,24 @@ service cloud.firestore {
       allow delete: if matchingUser() && resource.data.fromUid == request.auth.uid && spent('interactions','block/' + resource.data.toUid);
     }
     match /reports/{id} {
-      allow get: if admin() || (usable() && (resource == null ? id.matches('^.+~' + request.auth.uid + '$') : request.auth.uid == resource.data.fromUid));
+      allow get: if admin();
       allow list: if admin() && bounded(100);
       allow create: if validReport(id,request.resource.data);
-      allow update: if validReview(request.resource.data)
-        || (usable() && resource.data.fromUid == request.auth.uid && !('caseReference' in resource.data)
-          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['caseReference'])
-          && reservedCaseReference(id,request.resource.data.caseReference));
+      allow update: if validReview(id,request.resource.data);
+    }
+    match /reportReceipts/{id} {
+      allow get: if betaUser() && (resource == null ? id.matches('^.+~' + request.auth.uid + '$')
+        : resource.data.fromUid == request.auth.uid && resource.data.keys().hasOnly(['fromUid','caseReference','status'])
+          && validCaseReference(resource.data.caseReference) && resource.data.status in ['open','resolved','dismissed']);
+      allow create: if validReportReceipt(id,request.resource.data)
+        && ((usable() && request.resource.data.fromUid == request.auth.uid && request.resource.data.status == 'open'
+          && !exists(/databases/$(database)/documents/reports/$(id)))
+          || (admin() && get(/databases/$(database)/documents/reports/$(id)).data.status == 'open'
+            && request.resource.data.status in ['resolved','dismissed']));
+      allow update: if admin() && validReportReceipt(id,request.resource.data) && resource.data.status == 'open'
+        && get(/databases/$(database)/documents/reports/$(id)).data.status == 'open'
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status'])
+        && request.resource.data.status in ['resolved','dismissed'];
     }
     match /reportReferences/{id} {
       allow get: if admin();
